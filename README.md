@@ -80,15 +80,58 @@ sequentia-oracle-watcher --config watcher.json                  # slash any orac
 ## Tests
 
 ```sh
-python3 tests/test_attestation.py   # BIP340's own vectors, the golden vectors, every refusal
-python3 tests/test_signer.py        # the signer against a local feed
-python3 tests/test_bond.py          # the bond's rule, signatures and scripts, the watcher's index, the codec
-python3 tests/test_registry.py      # the registry record the signer signs, and what it refuses
+python3 tests/test_attestation.py     # BIP340's own vectors, the golden vectors, every refusal
+python3 tests/test_signer.py          # the signer against a local feed
+python3 tests/test_bond.py            # the bond's rule, signatures and scripts, the watcher's index, the codec
+python3 tests/test_registry.py        # the registry record the signer signs, and what it refuses
+python3 tests/test_watcher_rounds.py  # watcher incremental log verification without a node
 SEQUENTIAD=… SEQC=… python3 tests/test_bond_regtest.py   # bond, notice, withdrawal and slash on regtest
 ```
 
+With `SEQUENTIA_SRC` pointing at a [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia)
+checkout, `tests/test_attestation.py` also compares BIP340 over arbitrary
+message lengths with the node's test framework (CI runs this check). Changes to
+the bond, the signer's guards, or the watcher should also be tested with
+`tests/test_bond_regtest.py`, which requires a built `sequentiad` and `seqc`
+and does not run in CI.
+
 Python 3.10 or later, standard library only. The bond tool and the watcher
 also need a node's RPC and sequentia-contracts' `seqc`.
+
+## Development notes
+
+- **Format stability and downstream pins.** Contracts compile the format-2
+  message layout into their programs, and addresses commit to those programs. A
+  change to format-2 bytes requires a new format version, never an in-place
+  edit. Regenerate `vectors/attestations.json` with `tools/gen_vectors.py`
+  rather than editing it by hand; updates to the vectors or to
+  `sequentia_oracle/attestation.py` also need matching updates in
+  [`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts)
+  (`vectors/`, pinned by `vectors/PIN.json`) and Pignus
+  (`pignus/sequentia_oracle/`, pinned by `PIN.json`).
+- **Self-contained attestation module.** `sequentia_oracle/attestation.py`
+  remains Python standard-library only and must not import anything else in
+  this package, since downstream projects vendor it as a single file.
+- **Signing boundaries and key safety.** The key signs only messages and
+  digests constructed by the signer itself—never add a path that signs an
+  externally supplied 32-byte hash (`doc/format.md`, "What a signature means").
+  The signer serves no network traffic: keep publishing in a separate web
+  process without access to the key. Use test keys only in vectors and tests;
+  never commit real keys, machine-specific key paths, or logs signed by a real
+  key.
+- **Beacon and slash-prevention invariants.** Each beacon epoch draws a fresh
+  nonce, and `beacon_epochs` refuses any log that revisits an earlier program
+  (`doc/format.md`, "The beacon"). To prevent slashable conflicts
+  (`doc/format.md`, "The bond"), keep all three signer safeguards—refusing a
+  second price for an already-signed pair and time, refusing duplicate markets
+  for one pair, and locking the key file—and never run one key in two signers.
+- **Vendored bond covenant.** `sequentia_oracle/sequentia_contracts/` is a
+  pinned copy from `sequentia-contracts` (`PIN.json`). Update it only from
+  upstream `sequentia-contracts` with every hash in `PIN.json` updated (checked
+  by `tests/test_bond.py`), never by editing the vendored files here.
+- **Testing refusals.** Every guard (precisions, asset ids, jump guard,
+  frozen-feed guard, key file mode, one signer per log) lands with a test
+  showing that it refuses invalid input. Pull requests target `main`.
 
 ## License
 
