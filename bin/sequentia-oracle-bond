@@ -87,7 +87,7 @@ def main():
         mtp = B.chain_mtp(node)
         out = {"key": bond.key.hex(), "template": B.TEMPLATE_HASH, "bonds": []}
         for b in bonds:
-            cs = B.coins(node, b)
+            cs = B.coins(node, b, feerate, warn=say)
             for c in cs:
                 if c["state"] == B.NOTICED:
                     c["withdrawable_at"] = B.withdrawable_at(node, c, b)
@@ -104,7 +104,11 @@ def main():
         return 0
 
     if a.cmd in ("post", "top-up"):
-        have = [c for c in B.coins(node, bond) if c["state"] == B.BONDED]
+        amt_atoms = B.atoms(a.amount)
+        floor = B.min_coin_atoms(B.fee_rates(node).get(bond.asset), feerate)
+        if amt_atoms < floor:
+            raise SystemExit(f"--amount {a.amount} ({amt_atoms} atoms) is below the minimum spendable bond ({floor} atoms)")
+        have = [c for c in B.coins(node, bond, feerate, warn=say) if c["state"] == B.BONDED]
         if a.cmd == "post" and have:
             raise SystemExit(f"the bond already holds {len(have)} coin(s); `top-up` adds another")
         if a.cmd == "top-up" and not have:
@@ -120,7 +124,9 @@ def main():
 
     seqc = B.find_seqc(cfg.get("seqc"))
     want_state = B.BONDED if a.cmd == "notice" else B.NOTICED
-    cs = [c for c in B.coins(node, bond) if c["state"] == want_state]
+    # Owner notice and withdrawal pay fees from a wallet coin and may spend any
+    # positive explicit bond coin regardless of the slash-fee floor.
+    cs = [c for c in B.coins(node, bond, feerate, min_atoms=1, warn=say) if c["state"] == want_state]
     if a.coin:
         cs = [c for c in cs if outpoint(c) == a.coin]
         if not cs:
@@ -133,38 +139,58 @@ def main():
         to_script = info["scriptPubKey"]
         if to_script in (bond.spk(B.BONDED), bond.spk(B.NOTICED)):
             raise SystemExit("--to is the bond itself")
-    missing, sent = [], []
+    missing, sent, failed = [], [], []
     mtp = B.chain_mtp(node)
-    for c in cs:
-        if a.cmd == "withdraw":
-            at = B.withdrawable_at(node, c, bond)
-            if at is None or at > mtp:
-                say(f"{outpoint(c)}: its notice runs until median time {at}; the chain is at {mtp}")
+    try:
+        for c in cs:
+            try:
+                if a.cmd == "withdraw":
+                    at = B.withdrawable_at(node, c, bond)
+                    if at is None or at > mtp:
+                        say(f"{outpoint(c)}: its notice runs until median time {at}; the chain is at {mtp}")
+                        continue
+                recs = []
+                for r in log:
+                    if not isinstance(r, dict) or r.get("kind") != a.cmd or r.get("txid") != c["txid"]:
+                        continue
+                    try:
+                        rvout = int(r.get("vout", -1))
+                    except (ValueError, TypeError):
+                        continue
+                    if (rvout == c["vout"] and r.get("genesis") == genesis
+                            and (to_script is None or r.get("to") == to_script)
+                            and B.record_ok(bond.key, r)):
+                        recs.append(r)
+                if not recs:
+                    missing.append(signer_command(cfg, "--bond-" + a.cmd, c, genesis, to_script))
+                    continue
+                r = recs[-1]
+                if a.cmd == "notice":
+                    s = B.compose_moved(node, bond, c, "notice", bond.spk(B.NOTICED), fee_asset, feerate)
+                    s.finish(seqc, genesis, B.notice_path(r["signature"]))
+                else:
+                    s = B.compose_moved(node, bond, c, "withdraw", to_script, fee_asset, feerate)
+                    s.finish(seqc, genesis, B.withdraw_path(r["dest"], r["signature"]))
+                hexed = s.sign(node)
+                txid = node.sendrawtransaction(hexed)
+            except (B.BondError, R.RPCError, ValueError, OSError) as e:
+                failed.append({"coin": outpoint(c), "error": str(e)})
+                say(f"{a.cmd}: cannot spend {outpoint(c)}: {e}")
                 continue
-        recs = [r for r in log if r.get("kind") == a.cmd and r.get("txid") == c["txid"]
-                and int(r.get("vout", -1)) == c["vout"] and r.get("genesis") == genesis
-                and (to_script is None or r.get("to") == to_script) and B.record_ok(bond.key, r)]
-        if not recs:
-            missing.append(signer_command(cfg, "--bond-" + a.cmd, c, genesis, to_script))
-            continue
-        r = recs[-1]
-        if a.cmd == "notice":
-            s = B.compose_moved(node, bond, c, "notice", bond.spk(B.NOTICED), fee_asset, feerate)
-            s.finish(seqc, genesis, B.notice_path(r["signature"]))
-        else:
-            s = B.compose_moved(node, bond, c, "withdraw", to_script, fee_asset, feerate)
-            s.finish(seqc, genesis, B.withdraw_path(r["dest"], r["signature"]))
-        hexed = s.sign(node)
-        txid = node.sendrawtransaction(hexed)
-        sent.append({"coin": outpoint(c), "txid": txid, "fee": list(s.fee), "cost_milli": s.run.get("cost_milli")})
-        say(f"{a.cmd}: {outpoint(c)} in {txid}")
-    print(json.dumps({"sent": sent, "needs_signature": missing}, indent=1))
+            sent.append({"coin": outpoint(c), "txid": txid, "fee": list(s.fee), "cost_milli": s.run.get("cost_milli")})
+            say(f"{a.cmd}: {outpoint(c)} in {txid}")
+    finally:
+        out = {"sent": sent, "needs_signature": missing}
+        if failed:
+            out["failed"] = failed
+        print(json.dumps(out, indent=1), flush=True)
     if missing:
         say("the key has not signed for these coins; run on the signer's machine, then again here:")
         for m in missing:
             print(m, file=sys.stderr)
-        return 3
-    return 0
+    if failed:
+        return 1
+    return 3 if missing else 0
 
 
 if __name__ == "__main__":

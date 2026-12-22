@@ -68,6 +68,7 @@ class SignerTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="seqoracle-")
@@ -410,6 +411,371 @@ class SignerTest(unittest.TestCase):
         self.assertEqual(S.precision_of_scale(100_000), 5)
         with self.assertRaises(ValueError):
             S.precision_of_scale(250)
+
+    def test_clock_tolerance_rejects_future_timestamps_without_poisoning_latest(self):
+        custom_meta = {"updated": None}
+
+        class ClockFeed(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                u = int(time.time()) if custom_meta["updated"] is None else custom_meta["updated"]
+                body = json.dumps({**FEED, "_meta": {"updated": u}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        port = free_port()
+        srv = ThreadingHTTPServer(("127.0.0.1", port), ClockFeed)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{port}/prices"
+            s = S.Signer(self.cfg(source={"type": "http_bulk", "url": url}), create_key=True)
+            t0 = int(time.time())
+            custom_meta["updated"] = t0
+            self.assertEqual(s.tick(), 2)
+            self.assertEqual(s.latest["GOLD/USDX"], (t0, 300))
+
+            # Far-future `_meta.updated` (e.g. 2^32 - 1 or > now + CLOCK_TOLERANCE) is rejected
+            # and never locks out subsequent real-time signings.
+            for bad_ts in (int(time.time() + F.CLOCK_TOLERANCE + 5), 0xFFFFFFFF, True, -5):
+                custom_meta["updated"] = bad_ts
+                FEED["GOLD"] = {"price": 3050}
+                self.assertEqual(s.tick(), 0)
+                self.assertIsNotNone(s.source_error)
+                self.assertEqual(s.latest["GOLD/USDX"], (t0, 300))
+
+            # Direct `observed_at()` returning a future timestamp is also refused in Signer.tick().
+            custom_meta["updated"] = t0 + 1
+            s.source.refresh()
+            s.source.observed_at = lambda: time.time() + F.CLOCK_TOLERANCE + 10
+            self.assertEqual(s.tick(), 0)
+            self.assertIn("future timestamp", s.errors["GOLD/USDX"])
+            self.assertEqual(s.latest["GOLD/USDX"], (t0, 300))
+
+            # Returning to real time signs immediately without lockout.
+            del s.source.observed_at
+            custom_meta["updated"] = int(time.time()) + 2
+            self.assertEqual(s.tick(), 2)
+            self.assertEqual(s.latest["GOLD/USDX"][1], 305)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_price_source_uses_real_updated_and_fails_closed_when_missing_or_stale(self):
+        per_symbol = {
+            "GOLD": {"price": 3000, "updated": 1790000000},
+            "USDX": {"price": 1, "updated": 1790000005},
+            "tBTC": {"price": 60000, "updated": 1790000002},
+        }
+
+        class PerSymbolFeed(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                sym = self.path.lstrip("/")
+                body = json.dumps(per_symbol[sym]).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        port = free_port()
+        srv = ThreadingHTTPServer(("127.0.0.1", port), PerSymbolFeed)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{port}"
+        try:
+            now = int(time.time())
+            per_symbol["GOLD"] = {"price": 3000, "updated": now - 10}
+            per_symbol["USDX"] = {"price": 1, "updated": now - 40}
+            per_symbol["tBTC"] = {"price": 60000, "updated": now - 8}
+
+            s = S.Signer(self.cfg(source={"type": "http", "url": url, "feed_max_age": 120}),
+                         create_key=True)
+            self.assertEqual(s.tick(), 2)
+            # Two-leg markets take max(leg_timestamps) once both legs pass freshness/clock checks.
+            self.assertEqual(int(s.source.observed_at("GOLD/USDX")), now - 10)
+            self.assertEqual(int(s.source.observed_at("BTC/USDX", s.aliases)), now - 8)
+            self.assertEqual(s.latest["GOLD/USDX"], (now - 10, 300))
+            self.assertEqual(s.latest["BTC/USDX"], (now - 8, 6000))
+
+            # Polling again when neither leg updated does not fabricate a fresh timestamp.
+            time.sleep(0.05)
+            self.assertEqual(s.tick(), 0)
+            _, v2 = self.logs(s)
+            self.assertEqual(len(v2), 2)
+
+            # When GOLD updates while pegged USDX keeps its older (still-fresh) timestamp,
+            # GOLD/USDX advances to GOLD's new timestamp instead of freezing as same-time!
+            per_symbol["GOLD"] = {"price": 3050, "updated": now - 2}
+            self.assertEqual(s.tick(), 1)
+            self.assertEqual(s.latest["GOLD/USDX"], (now - 2, 305))
+
+            # Stale `updated` on either leg beyond `feed_max_age` fails closed.
+            per_symbol["USDX"] = {"price": 1, "updated": int(time.time()) - 300}
+            self.assertEqual(s.tick(), 0)
+            self.assertIn("stale feed", s.errors["GOLD/USDX"])
+            self.assertIn("stale feed", s.errors["BTC/USDX"])
+
+            # Missing `updated` fails closed when `feed_max_age > 0`...
+            src_checked = F.HttpPriceSource(url, feed_max_age=120)
+            per_symbol["GOLD"] = {"price": 3100}
+            with self.assertRaisesRegex(ValueError, "no `updated`"):
+                src_checked.reference_price("GOLD")
+            per_symbol["GOLD"] = 3100
+            with self.assertRaisesRegex(ValueError, "no `updated`"):
+                src_checked.reference_price("GOLD")
+
+            # ...and falls back cleanly to local observation time when `feed_max_age == 0`
+            # (matching undated mock price servers), while still enforcing CLOCK_TOLERANCE.
+            src_undated = F.HttpPriceSource(url, feed_max_age=0)
+            t_before = time.time()
+            per_symbol["GOLD"] = {"price": 3100}
+            self.assertEqual(src_undated.reference_price("GOLD"), 3100.0)
+            self.assertGreaterEqual(src_undated.observed_at(), t_before)
+            per_symbol["USDX"] = 1
+            self.assertEqual(src_undated.reference_price("USDX"), 1.0)
+            self.assertGreaterEqual(src_undated.observed_at("GOLD/USDX"), t_before)
+
+            # Future `updated` beyond CLOCK_TOLERANCE fails closed even with feed_max_age=0.
+            src_undated.refresh()
+            per_symbol["GOLD"] = {"price": 3100, "updated": int(time.time() + F.CLOCK_TOLERANCE + 20)}
+            with self.assertRaisesRegex(ValueError, "future"):
+                src_undated.reference_price("GOLD")
+            self.assertEqual(src_undated.observed_at(), 0.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_jump_guard_blocks_compounding_step_ladder(self):
+        s = S.Signer(self.cfg(max_jump=0.5, jump_rounds=3), create_key=True)
+        t0 = int(time.time()) - 20
+        s.source.refresh()
+        s.source.observed_at = lambda: t0
+        self.assertEqual(s.tick(), 2)
+        self.assertEqual(s.latest["GOLD/USDX"], (t0, 300))
+
+        # Step-ladder: +60% initial jump (300 -> 480), then +50% every round
+        # (480 -> 720 -> 1080 -> 1620 -> 2430). BTC/USDX continues signing (1),
+        # while GOLD/USDX must NOT slip through at round 3.
+        ladder = [4800, 7200, 10800, 16200, 24300]
+        for idx, gprice in enumerate(ladder, start=1):
+            FEED["GOLD"] = {"price": gprice}
+            s.source.refresh()
+            ts = t0 + idx
+            s.source.observed_at = lambda ts=ts: ts
+            self.assertEqual(s.tick(), 1, f"step {idx} ({gprice}) must sign only BTC/USDX")
+            self.assertIn("max_jump", s.errors.get("GOLD/USDX", ""))
+            self.assertEqual(s.latest["GOLD/USDX"], (t0, 300))
+
+        # Round 3 of the ladder (10800 -> 1080) reset the hold counter to 1 with anchor 1080;
+        # Round 5 (24300 -> 2430) reset the hold counter to 1 with anchor 2430.
+        # Once 24300 actually holds steady for 2 more rounds (rounds 2 and 3 of 3), it signs.
+        s.source.observed_at = lambda: t0 + 6
+        self.assertEqual(s.tick(), 1)
+        self.assertIn("held 2 of 3", s.errors["GOLD/USDX"])
+        s.source.observed_at = lambda: t0 + 7
+        self.assertEqual(s.tick(), 2)
+        self.assertNotIn("GOLD/USDX", s.errors)
+        self.assertEqual(s.latest["GOLD/USDX"], (t0 + 7, 2430))
+
+    def test_restore_preserves_quiet_and_renamed_markets_past_tail_bytes(self):
+        s = S.Signer(self.cfg(max_jump=0.5, jump_rounds=3), create_key=True)
+        t0 = int(time.time()) - 5000
+        s.source.refresh()
+        s.source.observed_at = lambda: t0
+        self.assertEqual(s.tick(), 2)
+        gold_pair = s._pair_key("GOLD/USDX")
+        self.assertEqual(s.latest[gold_pair], (t0, 300))
+
+        # Append > TAIL_BYTES (512 KiB) of BTC/USDX records while GOLD/USDX stays completely quiet.
+        btc_b, btc_q, btc_p = s._pair_key("BTC/USDX")
+        sample_v2, sample_v1 = [], []
+        for i in range(1, 9):
+            ts = t0 + i
+            price = 6000 + i
+            sample_v2.append(A.AttestationV2(s.key, btc_b, btc_q, price, btc_p, ts, s.beacon).sign(s.sec).to_json(market="BTC/USDX"))
+            sample_v1.append(A.v1_line(A.v1_sign(s.sec, "BTC/USDX", ts, price, s.price_scale)))
+        last_v2 = A.AttestationV2(s.key, btc_b, btc_q, 6009, btc_p, t0 + 1399, s.beacon).sign(s.sec).to_json(market="BTC/USDX")
+        last_v1 = A.v1_line(A.v1_sign(s.sec, "BTC/USDX", t0 + 1399, 6009, s.price_scale))
+        chunk_v2 = [sample_v2[i % len(sample_v2)] for i in range(1400)] + [last_v2]
+        chunk_v1 = [sample_v1[i % len(sample_v1)] for i in range(1400)] + [last_v1]
+        with open(s.log_v2, "a") as f:
+            f.write("\n".join(chunk_v2) + "\n")
+        with open(s.log_v1, "a") as f:
+            f.write("\n".join(chunk_v1) + "\n")
+        self.assertGreater(os.path.getsize(s.log_v2), S.TAIL_BYTES)
+
+        # Test BOTH state-file restore AND full log scan fallback (with state file removed)
+        # while simultaneously renaming GOLD/USDX -> XAU/USDX over the exact same (GOLD, USDX, 5) pair!
+        renamed_cfg = self.cfg(
+            markets=["XAU/USDX", "BTC/USDX"],
+            assets={"XAU": GOLD, "USDX": USDX, "BTC": "unit:BTC"},
+            precisions={"XAU": 8, "USDX": 2, "BTC": 8},
+            symbols={"XAU": "GOLD", "BTC": "tBTC"},
+            max_jump=0.5,
+            jump_rounds=3,
+        )
+        expected_btc_ts = t0 + 1399
+        for idx, remove_state in enumerate((False, True)):
+            if remove_state and os.path.exists(s.state_path):
+                os.unlink(s.state_path)
+            restarted = S.Signer(renamed_cfg)
+            self.assertEqual(restarted.latest[gold_pair], (t0, 300))
+            self.assertEqual(restarted.latest["XAU/USDX"], (t0, 300))
+            self.assertEqual(restarted.latest["BTC/USDX"][0], expected_btc_ts)
+
+            # 1) Same-second conflict guard holds for renamed XAU/USDX at t0!
+            FEED["GOLD"] = {"price": 3100}
+            restarted.source.refresh()
+            restarted.source.observed_at = lambda: t0
+            self.assertEqual(restarted.tick(), 0)
+            self.assertIn("conflict that slashes", restarted.errors["XAU/USDX"])
+
+            # 2) Jump guard reference (300) holds for quiet/renamed XAU/USDX past TAIL_BYTES!
+            FEED["GOLD"] = {"price": 30000}
+            restarted.source.refresh()
+            next_ts = t0 + 2000 + idx
+            restarted.source.observed_at = lambda next_ts=next_ts: next_ts
+            restarted.tick()
+            self.assertIn("max_jump", restarted.errors["XAU/USDX"])
+            self.assertEqual(restarted.latest["XAU/USDX"], (t0, 300))
+            expected_btc_ts = next_ts
+
+        # 3) Changing precision (5 -> 6, price_scale 1e5 -> 1e6) is a distinct feed tuple
+        # and does not treat the 10x scaled integer as a jump or same-second conflict.
+        FEED["GOLD"] = {"price": 3000}
+        prec6 = S.Signer(self.cfg(precision=6))
+        prec6.source.refresh()
+        prec6.source.observed_at = lambda: t0
+        self.assertEqual(prec6.tick(), 2)
+        self.assertEqual(prec6.latest["GOLD/USDX"], (t0, 3000))
+
+    def test_v1_write_failure_does_not_forget_v2_record_across_sibling_sign_and_restart(self):
+        s = S.Signer(self.cfg(), create_key=True)
+        t0 = int(time.time()) - 10
+        s.source.refresh()
+        s.source.observed_at = lambda: t0
+
+        real_append = S.append_line
+        fail_first_v1 = {"armed": True}
+
+        def flaky_append(path, line):
+            if path == s.log_v1 and fail_first_v1["armed"]:
+                fail_first_v1["armed"] = False
+                raise OSError("simulated disk error writing format-1 log")
+            return real_append(path, line)
+
+        S.append_line = flaky_append
+        try:
+            # GOLD/USDX writes v2 then fails v1; sibling BTC/USDX succeeds and checkpoints `.state`.
+            self.assertEqual(s.tick(), 1)
+        finally:
+            S.append_line = real_append
+
+        self.assertIn("simulated disk error", s.errors["GOLD/USDX"])
+        # In-memory state already recorded GOLD/USDX's durable format-2 signature.
+        self.assertEqual(s.latest["GOLD/USDX"], (t0, 300))
+
+        # Restart from `.state` + logs, then move GOLD's price at the SAME timestamp `t0`:
+        # must refuse the slashable conflict rather than forgetting GOLD/USDX's v2 signature!
+        restarted = S.Signer(self.cfg())
+        self.assertEqual(restarted.latest["GOLD/USDX"], (t0, 300))
+        FEED["GOLD"] = {"price": 3100}
+        restarted.source.refresh()
+        restarted.source.observed_at = lambda: t0
+        self.assertEqual(restarted.tick(), 0)
+        self.assertIn("conflict that slashes", restarted.errors["GOLD/USDX"])
+
+    def test_corrupt_state_file_warns_and_falls_back_to_full_log_rescan(self):
+        import contextlib
+        import io
+
+        s = S.Signer(self.cfg(), create_key=True)
+        t0 = int(time.time()) - 30
+        s.source.refresh()
+        s.source.observed_at = lambda: t0
+        self.assertEqual(s.tick(), 2)
+
+        corrupt_cases = [
+            "{not valid json",
+            json.dumps(["a", "list"]),
+            json.dumps({"key": s.key.hex(), "v1": [1, 2, 3], "pairs": {}}),
+            json.dumps({"key": s.key.hex(), "v1": {}, "pairs": "not-a-dict"}),
+            json.dumps({"key": s.key.hex(), "v1": {}, "pairs": {},
+                        "v2_log": {"offset": "not-an-int", "head": "abc"}}),
+            json.dumps({"key": s.key.hex(), "v1": {"GOLD/USDX:100000": {"time": True, "price": 300}},
+                        "pairs": {}}),
+        ]
+        for raw_state in corrupt_cases:
+            with open(s.state_path, "w") as f:
+                f.write(raw_state)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                restarted = S.Signer(self.cfg())
+            self.assertIn("warning: ignoring corrupt state file", buf.getvalue())
+            self.assertEqual(restarted.latest["GOLD/USDX"], (t0, 300))
+            self.assertEqual(restarted.latest["BTC/USDX"], (t0, 6000))
+
+    def test_v2_fsync_failure_after_partial_write_prevents_state_advance_and_conflict(self):
+        s = S.Signer(self.cfg(), create_key=True)
+        t0 = int(time.time()) - 60
+        s.source.refresh()
+        s.source.observed_at = lambda: t0
+        self.assertEqual(s.tick(), 2)
+        with open(s.state_path) as f:
+            clean_offset = json.load(f)["v2_log"]["offset"]
+
+        # Next round at `t1`: `append_line` writes GOLD/USDX's format-2 line to disk
+        # and then raises `OSError("fsync failed")`, while sibling BTC/USDX succeeds.
+        t1 = t0 + 30
+        s.source.observed_at = lambda: t1
+        real_append = S.append_line
+        fail_v2_once = {"armed": True}
+
+        def fsync_fail_append(path, line):
+            if path == s.log_v2 and fail_v2_once["armed"]:
+                fail_v2_once["armed"] = False
+                with open(path, "a") as fh:
+                    fh.write(line + "\n")
+                    fh.flush()
+                raise OSError("fsync failed")
+            return real_append(path, line)
+
+        S.append_line = fsync_fail_append
+        try:
+            self.assertEqual(s.tick(), 1)
+        finally:
+            S.append_line = real_append
+
+        self.assertIn("fsync failed", s.errors["GOLD/USDX"])
+        # In-memory state already holds `(t1, 300)` even though `append_line` raised.
+        self.assertEqual(s.latest["GOLD/USDX"], (t1, 300))
+        # `.state` offset was NOT advanced past the partial round!
+        with open(s.state_path) as f:
+            self.assertEqual(json.load(f)["v2_log"]["offset"], clean_offset)
+
+        # In-process conflict guard refuses a different price at `t1`.
+        FEED["GOLD"] = {"price": 3100}
+        s.source.refresh()
+        s.source.observed_at = lambda: t1
+        self.assertEqual(s.tick(), 0)
+        self.assertIn("conflict that slashes", s.errors["GOLD/USDX"])
+
+        # Restarting rescans from `clean_offset`, recovers GOLD/USDX `(t1, 300)`,
+        # and still refuses the conflicting price at `t1`!
+        restarted = S.Signer(self.cfg())
+        self.assertEqual(restarted.latest["GOLD/USDX"], (t1, 300))
+        self.assertEqual(restarted.latest["BTC/USDX"], (t1, 6000))
+        restarted.source.refresh()
+        restarted.source.observed_at = lambda: t1
+        self.assertEqual(restarted.tick(), 0)
+        self.assertIn("conflict that slashes", restarted.errors["GOLD/USDX"])
 
 
 if __name__ == "__main__":

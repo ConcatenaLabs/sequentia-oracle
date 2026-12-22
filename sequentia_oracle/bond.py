@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 
 from . import attestation as A
@@ -46,8 +47,19 @@ PATH_T = ("Either<Either<Signature, (u256, Signature)>, "
 # vsize of each spend, from sequentia-contracts' harness record b1 (slash 598,
 # notice 598, withdrawal 608), rounded up for a change output.
 VSIZE = {"notice": 700, "withdraw": 700, "slash": 700}
+# An explicit Elements output plus a spending input, priced at the node's upper
+# dust relay rate (3,000 RFA/kvB). When the bond asset is not a fee asset, a
+# slash pays its fee from a wallet coin and needs only 2 atoms (1 burned, 1 to
+# the presenter).
+DUST_VSIZE = 226
+DUST_FEERATE_RFA_PER_KVB = 3000
+MIN_COIN_ATOMS = 2
 RATE_SCALE = 100_000_000
 DEFAULT_FEERATE_RFA_PER_KVB = 2000
+
+
+def _default_warn(msg):
+    print(f"sequentia-oracle-bond: {msg}", file=sys.stderr, flush=True)
 
 
 class BondError(ValueError):
@@ -111,13 +123,22 @@ class Bond:
 
     @classmethod
     def from_record(cls, d):
-        if d.get("kind") != "bond":
+        if not isinstance(d, dict) or d.get("kind") != "bond":
             raise BondError("not a bond declaration")
-        b = cls(d["key"], d["asset"], int(d["notice"], 16))
+        try:
+            notice = d["notice"]
+            if not isinstance(notice, str):
+                raise BondError("bond notice must be a hex string")
+            b = cls(d["key"], d["asset"], int(notice, 16))
+            bonded, noticed = b.spk(BONDED), b.spk(NOTICED)
+        except BondError:
+            raise
+        except (KeyError, ValueError, TypeError) as e:
+            raise BondError(f"malformed bond declaration: {e}") from None
         if d.get("template") != TEMPLATE_HASH:
             raise BondError(f"a bond declared under template {d.get('template')}, not {TEMPLATE_HASH}")
-        for st, name in ((BONDED, "bonded"), (NOTICED, "noticed")):
-            if name in d and d[name] != b.spk(st):
+        for spk, name in ((bonded, "bonded"), (noticed, "noticed")):
+            if name in d and d[name] != spk:
                 raise BondError(f"the declaration's {name} script is not the one its terms derive")
         return b
 
@@ -207,14 +228,22 @@ def read_log(path):
     return out
 
 
-def declared(records, key=None):
-    """Every bond the log declares, oldest first, each once."""
+def declared(records, key=None, strict=True):
+    """Every bond the log declares, oldest first, each once. With `strict`
+    false (reading an untrusted remote log), malformed or foreign-key lines
+    are skipped so they cannot hide an earlier valid declaration."""
+    want_key = None if key is None else bytes(key)
     out = []
     for d in records:
-        if d.get("kind") == "bond":
-            b = Bond.from_record(d)
-            if key is not None and b.key != bytes(key):
-                raise BondError("the bond log declares a bond of another key")
+        if isinstance(d, dict) and d.get("kind") == "bond":
+            try:
+                b = Bond.from_record(d)
+                if want_key is not None and b.key != want_key:
+                    raise BondError("the bond log declares a bond of another key")
+            except BondError:
+                if strict:
+                    raise
+                continue
             if not any(b.same(x) for x in out):
                 out.append(b)
     return out
@@ -243,16 +272,75 @@ def feed_of(message):
 
 # ------------------------------------------------------------------- chain
 
-def coins(node, bond):
-    """Every coin at the bond's two scripts, unspent, from the node's UTXO set:
-    dicts of txid, vout, amount (atoms), asset, state, height."""
+def dust_atoms(rate, feerate_kvb=DUST_FEERATE_RFA_PER_KVB):
+    return fee_atoms(rate, DUST_VSIZE, max(int(feerate_kvb), DUST_FEERATE_RFA_PER_KVB))
+
+
+def min_coin_atoms(rate=None, feerate_kvb=DEFAULT_FEERATE_RFA_PER_KVB):
+    """Minimum slashable bond coin in atoms: enough that its unburned half
+    covers the slash fee and leaves a non-dust presenter output when the bond
+    asset is a fee asset, and 2 atoms (compose_slash's non-fee floor: 1 burned,
+    1 to the presenter) otherwise."""
+    if rate:
+        fee = fee_atoms(rate, VSIZE["slash"], feerate_kvb)
+        dust = dust_atoms(rate, feerate_kvb)
+        return max(MIN_COIN_ATOMS, 2 * (fee + dust))
+    return MIN_COIN_ATOMS
+
+
+def coins(node, bond, feerate_kvb=DEFAULT_FEERATE_RFA_PER_KVB, min_atoms=None, warn=_default_warn):
+    """Every spendable coin of `bond.asset` at the bond's two scripts, unspent,
+    from the node's UTXO set: dicts of txid, vout, amount (atoms), asset,
+    state, height. Confidential outputs, foreign assets and outputs below
+    `min_atoms` (default: `min_coin_atoms` for slashing/posting; pass
+    `min_atoms=1` for owner notice/withdrawal) are skipped and logged via
+    `warn`."""
     want = {bond.spk(BONDED): BONDED, bond.spk(NOTICED): NOTICED}
-    r = node.call("scantxoutset", "start", [{"desc": "raw(%s)" % s} for s in want], wallet=False)
+    r = node.call("scantxoutset", "start", [{"desc": "raw(%s)" % s} for s in want], wallet=False) or {}
+    if min_atoms is None:
+        rates = fee_rates(node)
+        floor = min_coin_atoms(rates.get(bond.asset), feerate_kvb)
+    else:
+        floor = max(1, int(min_atoms))
     out = []
     for u in r.get("unspents", []):
-        out.append({"txid": u["txid"], "vout": int(u["vout"]), "amount": atoms(u["amount"]),
-                    "asset": u.get("asset"), "state": want[u["scriptPubKey"]], "height": u.get("height"),
-                    "script": u["scriptPubKey"]})
+        if not isinstance(u, dict):
+            continue
+        spk = u.get("scriptPubKey")
+        if spk not in want:
+            continue
+        label = f"{u.get('txid', '?')}:{u.get('vout', '?')}"
+        raw_amount = u.get("amount")
+        if raw_amount is None or isinstance(raw_amount, bool) or u.get("amountcommitment") or u.get("assetcommitment"):
+            if warn:
+                warn(f"skipping confidential or non-numeric output {label} at bond script")
+            continue
+        asset = u.get("asset")
+        if not isinstance(asset, str) or asset.lower() != bond.asset:
+            if warn:
+                warn(f"skipping foreign-asset output {label} ({asset}) at bond script")
+            continue
+        try:
+            txid = str(u["txid"]).lower()
+            if len(bytes.fromhex(txid)) != 32:
+                raise ValueError("txid is not 32 bytes")
+            vout = int(u["vout"])
+            amount = atoms(raw_amount)
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            if warn:
+                warn(f"skipping malformed output {label} at bond script")
+            continue
+        if vout < 0 or amount <= 0:
+            if warn:
+                warn(f"skipping non-positive output {txid}:{vout} ({amount} atoms) at bond script")
+            continue
+        if amount < floor:
+            if warn:
+                warn(f"skipping dust output {txid}:{vout} ({amount} atoms < {floor} minimum) at bond script")
+            continue
+        out.append({"txid": txid, "vout": vout, "amount": amount,
+                    "asset": bond.asset, "state": want[spk], "height": u.get("height"),
+                    "script": spk})
     return sorted(out, key=lambda c: (c["state"], c["height"] or 0, c["txid"], c["vout"]))
 
 
@@ -398,11 +486,12 @@ def compose_moved(node, bond, coin, kind, to_script, fee_asset, feerate_kvb=DEFA
         raise BondError(f"this node takes no fee in {fee_asset[:16]}…; name an accepted fee asset. "
                         "Nothing falls back to another asset")
     fee = fee_atoms(rates[fee_asset], VSIZE[kind], feerate_kvb)
+    fee_dust = dust_atoms(rates[fee_asset], feerate_kvb)
     state = BONDED if kind == "notice" else NOTICED
     s = Spend(bond, state, coin, kind)
     seq = bond.notice if kind == "withdraw" else 0xffffffff
     s.add_input(coin["txid"], coin["vout"], bond.asset, coin["amount"], coin["script"], seq)
-    ftxid, fvout, famount, fspk = _fee_coin(node, fee_asset, fee + 1)
+    ftxid, fvout, famount, fspk = _fee_coin(node, fee_asset, fee + fee_dust)
     s.add_input(ftxid, fvout, fee_asset, famount, fspk, 0xfffffffe)
     change = node.getrawchangeaddress()
     change_spk = node.getaddressinfo(change)["scriptPubKey"]
@@ -418,25 +507,35 @@ def compose_slash(node, bond, coin, pay_to_script, fee_asset=None, feerate_kvb=D
     OP_RETURN; the rest to the presenter at output 1. The fee is paid in the
     bond's asset out of the presenter's half when the node takes it, else by a
     wallet coin of `fee_asset`."""
-    c = coin["amount"]
+    c = int(coin["amount"])
+    if c <= 0:
+        raise BondError("bond coin amount must be positive")
+    if str(coin.get("asset", bond.asset)).lower() != bond.asset:
+        raise BondError("coin asset does not match the bond's asset")
     burn = SA.oracle_bond_burn_min(c)
     rates = fee_rates(node)
     s = Spend(bond, coin["state"], coin, "slash")
     s.add_input(coin["txid"], coin["vout"], bond.asset, c, coin["script"])
     if bond.asset in rates:
         fee = fee_atoms(rates[bond.asset], VSIZE["slash"], feerate_kvb)
+        dust = dust_atoms(rates[bond.asset], feerate_kvb)
         if c - burn <= fee:
             raise BondError(f"the coin's unburned half ({c - burn} atoms) does not pay the fee ({fee})")
+        if c - burn - fee < dust:
+            raise BondError(f"the coin's presenter output ({c - burn - fee} atoms) is below dust ({dust})")
         s.tx.vout = [T.TxOut(bond.asset, burn, BURN_SCRIPT),
                      T.TxOut(bond.asset, c - burn - fee, bytes.fromhex(pay_to_script)),
                      T.TxOut(bond.asset, fee, b"")]
         s.fee = (bond.asset, fee)
         return s
+    if c - burn <= 0:
+        raise BondError("the coin's unburned half is zero")
     if not fee_asset or fee_asset not in rates:
         raise BondError(f"this node takes no fee in the bond's asset {bond.asset[:16]}…; name a "
                         "`fee_asset` it takes, held by the wallet")
     fee = fee_atoms(rates[fee_asset], VSIZE["slash"], feerate_kvb)
-    ftxid, fvout, famount, fspk = _fee_coin(node, fee_asset, fee + 1)
+    fee_dust = dust_atoms(rates[fee_asset], feerate_kvb)
+    ftxid, fvout, famount, fspk = _fee_coin(node, fee_asset, fee + fee_dust)
     s.add_input(ftxid, fvout, fee_asset, famount, fspk, 0xffffffff)
     change_spk = node.getaddressinfo(node.getrawchangeaddress())["scriptPubKey"]
     s.tx.vout = [T.TxOut(bond.asset, burn, BURN_SCRIPT),

@@ -16,6 +16,7 @@ and the same observation twice.
 """
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from . import feed as F
 
 # Every top-level key a signer config may have. Anything else is refused: a
 # setting that goes nowhere is one the operator believes is protecting them.
-CONFIG_KEYS = ("keyfile", "log_v1", "log_v2", "status", "interval", "formats",
+CONFIG_KEYS = ("keyfile", "log_v1", "log_v2", "status", "state", "interval", "formats",
                "markets", "assets", "precisions", "symbols", "precision",
                "max_jump", "jump_rounds", "flat_rounds", "source", "beacon", "bond")
 
@@ -195,6 +196,73 @@ def read_tail(path):
     return out
 
 
+HEAD_BYTES = 4096
+
+
+def _log_checkpoint(path):
+    """(size, sha256_of_head) of an append-only log, or (0, '') when absent."""
+    try:
+        size = os.path.getsize(path)
+        if size <= 0:
+            return 0, ""
+        with open(path, "rb") as f:
+            head = f.read(min(HEAD_BYTES, size))
+        return size, hashlib.sha256(head).hexdigest()
+    except OSError:
+        return 0, ""
+
+
+def _is_plain_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _resume_offset(path, meta):
+    """Byte offset to resume scanning `path` from when `meta` matches its
+    prefix, else 0 so a truncated or replaced log is rescanned completely."""
+    if not isinstance(meta, dict):
+        return 0
+    raw_off = meta.get("offset", 0)
+    want_head = meta.get("head", "")
+    if not _is_plain_int(raw_off) or raw_off <= 0 or not isinstance(want_head, str) or not want_head:
+        return 0
+    saved = raw_off
+    try:
+        size = os.path.getsize(path)
+        if size < saved:
+            return 0
+        with open(path, "rb") as f:
+            head = f.read(min(HEAD_BYTES, saved))
+            if hashlib.sha256(head).hexdigest() != want_head:
+                return 0
+            f.seek(saved - 1)
+            if f.read(1) != b"\n":
+                return 0
+        return saved
+    except OSError:
+        return 0
+
+
+def _stream_records(path, offset=0):
+    """Yield every JSON object record in `path` from `offset` onward without
+    buffering the whole file in memory."""
+    try:
+        with open(path, "rb") as f:
+            if offset > 0:
+                f.seek(offset)
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(d, dict):
+                    yield d
+    except OSError:
+        return
+
+
 def write_atomic(path, data):
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w") as f:
@@ -230,6 +298,8 @@ class Signer:
                 "signs a price wrong by a power of ten and the signature over it "
                 "is perfectly good.")
         self.refs = {}
+        self._market_to_pair = {}
+        self._pair_to_market = {}
         if 2 in self.formats:
             assets = {k.upper(): v for k, v in cfg.get("assets", {}).items()}
             missing = [s for s in need if s not in assets]
@@ -252,6 +322,9 @@ class Signer:
                         f"and time whenever the feed prices them apart, and those "
                         f"two attestations slash this oracle's bond")
                 pairs[pair] = m
+                pk = (self.refs[b], self.refs[q], self.precision)
+                self._market_to_pair[m] = pk
+                self._pair_to_market[pk] = m
         self.aliases = {k.upper(): v for k, v in cfg.get("symbols", {}).items()}
         self.interval = float(cfg.get("interval", 60))
         static = (cfg.get("source") or {}).get("type") == "static"
@@ -262,11 +335,13 @@ class Signer:
         self.log_v1 = cfg.get("log_v1") or os.path.join(base, "attestations.log")
         self.log_v2 = cfg.get("log_v2") or os.path.join(base, "attestations-v2.log")
         self.status_path = cfg.get("status") or os.path.join(base, "signer-status.json")
+        default_state = (self.log_v2 if 2 in self.formats else self.log_v1) + ".state"
+        self.state_path = cfg.get("state") or default_state
         self.source = build_source(cfg)
 
         keyfile = cfg["keyfile"]
         logs_exist = any(os.path.exists(p) and os.path.getsize(p) > 0
-                         for p in (self.log_v1, self.log_v2))
+                         for p in (self.log_v1, self.log_v2, self.state_path))
         if os.path.exists(keyfile):
             self.sec = read_key(keyfile)
         elif create_key and not logs_exist:
@@ -282,8 +357,10 @@ class Signer:
                               f"a fresh install, or restore the backup.")
         self.key = A.xonly_pubkey(self.sec)
         self._lock_fd = None
-        self.latest = {}            # market -> (timestamp, price) last signed
-        self.signed_beacon = {}     # market -> the beacon its last record names
+        self.latest = {}            # market and (base, quote, precision) -> (ts, price)
+        self.signed_beacon = {}     # market and (base, quote, precision) -> beacon bytes
+        self._v2_records = {}       # (base, quote, precision) -> (ts, price, beacon)
+        self._v1_records = {}       # (market, price_scale) -> (ts, price)
         self._flat = {}
         self._jump = {}
         self.errors = {}
@@ -399,8 +476,10 @@ class Signer:
                 f"the record every rotation is replayed from; restore it from the "
                 f"backup or from a publisher's copy, never edit it") from None
         if not self.epochs:
-            if any(str(d.get("beacon", "0" * 64)) != "0" * 64
-                   for d in read_tail(self.log_v2)):
+            used_beacon = (any(b != A.NO_BEACON for _, _, b in self._v2_records.values())
+                           or any(str(d.get("beacon", "0" * 64)) != "0" * 64
+                                  for d in read_tail(self.log_v2)))
+            if used_beacon:
                 raise ConfigError(
                     f"no beacon log at {self.beacon_log}, but this signer's "
                     f"format-2 log names a beacon. Restore the beacon log: a new "
@@ -469,22 +548,175 @@ class Signer:
             raise ConfigError(f"another signer holds {kpath}: it signs with this key "
                               f"into other logs. One key, one signer") from None
 
+    def _pair_key(self, market):
+        return self._market_to_pair.get(market)
+
+    def _latest_of(self, market):
+        pk = self._pair_key(market)
+        by_pair = self.latest.get(pk) if pk is not None else None
+        by_name = self.latest.get(market)
+        if by_pair is not None and by_name is not None:
+            return by_pair if by_pair[0] >= by_name[0] else by_name
+        return by_pair if by_pair is not None else by_name
+
+    def _beacon_of(self, market):
+        pk = self._pair_key(market)
+        if pk is not None and pk in self.signed_beacon:
+            return self.signed_beacon[pk]
+        return self.signed_beacon.get(market, self.beacon)
+
+    def _apply_v2(self, pk, ts, price, beacon):
+        prev = self._v2_records.get(pk)
+        if prev is None or ts >= prev[0]:
+            self._v2_records[pk] = (ts, price, beacon)
+            self.latest[pk] = (ts, price)
+            self.signed_beacon[pk] = beacon
+            m = self._pair_to_market.get(pk)
+            if m is not None:
+                mprev = self.latest.get(m)
+                if mprev is None or ts >= mprev[0]:
+                    self.latest[m] = (ts, price)
+                    self.signed_beacon[m] = beacon
+
+    def _apply_v1(self, market, scale, ts, price):
+        vk = (market, scale)
+        prev = self._v1_records.get(vk)
+        if prev is None or ts >= prev[0]:
+            self._v1_records[vk] = (ts, price)
+        if scale == self.price_scale and market in self.markets:
+            mprev = self.latest.get(market)
+            if mprev is None or ts > mprev[0]:
+                self.latest[market] = (ts, price)
+
+    def _save_state(self):
+        v1_size, v1_head = _log_checkpoint(self.log_v1)
+        v2_size, v2_head = _log_checkpoint(self.log_v2)
+        payload = {
+            "key": self.key.hex(),
+            "pairs": {
+                f"{b.hex()}:{q.hex()}:{prec}": {
+                    "time": ts, "price": price, "beacon": beacon.hex(),
+                }
+                for (b, q, prec), (ts, price, beacon) in sorted(
+                    self._v2_records.items(), key=lambda x: (x[0][0].hex(), x[0][1].hex(), x[0][2]))
+            },
+            "v1": {
+                f"{m}:{scale}": {"time": ts, "price": price}
+                for (m, scale), (ts, price) in sorted(self._v1_records.items())
+            },
+            "v1_log": {"offset": v1_size, "head": v1_head},
+            "v2_log": {"offset": v2_size, "head": v2_head},
+        }
+        write_atomic(self.state_path, json.dumps(payload, sort_keys=True) + "\n")
+
+    def _load_state_file(self):
+        """Parse and validate `self.state_path`. Returns `(v1_entries, v2_entries,
+        off_v1, off_v2)`, or `((), (), 0, 0)` after logging a warning when the
+        state file is corrupt or malformed so startup falls back to a full log
+        rescan."""
+        if not os.path.exists(self.state_path):
+            return (), (), 0, 0
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                st = json.load(f)
+            if not isinstance(st, dict):
+                raise ValueError("root value is not a JSON object")
+            key_s = st.get("key")
+            if not isinstance(key_s, str):
+                raise ValueError("`key` is not a string")
+            if key_s.lower() != self.key.hex():
+                return (), (), 0, 0
+            raw_v1 = st.get("v1", {})
+            raw_pairs = st.get("pairs", {})
+            if not isinstance(raw_v1, dict) or not isinstance(raw_pairs, dict):
+                raise ValueError("`v1` and `pairs` must be objects")
+            for meta_name in ("v1_log", "v2_log"):
+                meta = st.get(meta_name)
+                if meta is not None:
+                    if not isinstance(meta, dict):
+                        raise ValueError(f"`{meta_name}` is not an object")
+                    if not _is_plain_int(meta.get("offset", 0)) or meta.get("offset", 0) < 0:
+                        raise ValueError(f"`{meta_name}.offset` is not a non-negative integer")
+                    if not isinstance(meta.get("head", ""), str):
+                        raise ValueError(f"`{meta_name}.head` is not a string")
+            v1_entries = []
+            for k, rec in raw_v1.items():
+                if not isinstance(k, str) or ":" not in k or not isinstance(rec, dict):
+                    raise ValueError("malformed `v1` entry")
+                m, scale_s = k.rsplit(":", 1)
+                scale = int(scale_s)
+                ts, price = rec.get("time"), rec.get("price")
+                if (not canonical(m) or scale <= 0
+                        or not _is_plain_int(ts) or ts <= 0
+                        or not _is_plain_int(price) or price <= 0):
+                    raise ValueError("invalid `v1` entry values")
+                v1_entries.append((canonical(m), scale, ts, price))
+            v2_entries = []
+            for k, rec in raw_pairs.items():
+                if not isinstance(k, str) or k.count(":") != 2 or not isinstance(rec, dict):
+                    raise ValueError("malformed `pairs` entry")
+                b_hex, q_hex, p_s = k.split(":")
+                b, q = bytes.fromhex(b_hex), bytes.fromhex(q_hex)
+                prec = int(p_s)
+                ts, price = rec.get("time"), rec.get("price")
+                beacon_s = rec.get("beacon", "00" * 32)
+                if (len(b) != 32 or len(q) != 32 or not (0 <= prec <= A.MAX_PRECISION)
+                        or not _is_plain_int(ts) or not (0 < ts <= 0xFFFFFFFF)
+                        or not _is_plain_int(price) or not (0 < price < (1 << 63))
+                        or not isinstance(beacon_s, str)):
+                    raise ValueError("invalid `pairs` entry values")
+                beacon = bytes.fromhex(beacon_s)
+                if len(beacon) != 32:
+                    raise ValueError("`beacon` is not 32 bytes")
+                v2_entries.append(((b, q, prec), ts, price, beacon))
+            off_v1 = _resume_offset(self.log_v1, st.get("v1_log"))
+            off_v2 = _resume_offset(self.log_v2, st.get("v2_log"))
+            return v1_entries, v2_entries, off_v1, off_v2
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            say(f"warning: ignoring corrupt state file {self.state_path} ({e}); rescanning logs")
+            return (), (), 0, 0
+
     def _restore(self):
-        """The last price each market was signed at, from the logs, so a
-        restart neither re-signs an observation nor forgets the jump guard's
-        reference."""
-        for d in read_tail(self.log_v1):
-            m = canonical(d.get("market", ""))
-            if m in self.markets and "price" in d:
-                self.latest[m] = (int(d["timestamp"]), int(d["price"]))
-        for d in read_tail(self.log_v2):
-            m = canonical(d.get("market", ""))
-            if m in self.markets and "price" in d and \
-                    str(d.get("key", "")).lower() == self.key.hex():
-                prev = self.latest.get(m)
-                if prev is None or int(d["time"]) >= prev[0]:
-                    self.latest[m] = (int(d["time"]), int(d["price"]))
-                    self.signed_beacon[m] = bytes.fromhex(str(d.get("beacon") or "00" * 32))
+        """Restore the last signed `(time, price, beacon)` for every format-2
+        `(base, quote, precision)` tuple and format-1 `(market, price_scale)`
+        from the compact state file and full append-only logs, without losing
+        quiet or renamed markets past `TAIL_BYTES`."""
+        v1_entries, v2_entries, off_v1, off_v2 = self._load_state_file()
+        for m, scale, ts, price in v1_entries:
+            self._apply_v1(m, scale, ts, price)
+        for pk, ts, price, beacon in v2_entries:
+            self._apply_v2(pk, ts, price, beacon)
+
+        for d in _stream_records(self.log_v1, off_v1):
+            try:
+                m = canonical(d.get("market", ""))
+                scale = int(d["price_scale"]) if "price_scale" in d else self.price_scale
+                if m and "price" in d and "timestamp" in d:
+                    self._apply_v1(m, scale, int(d["timestamp"]), int(d["price"]))
+            except (KeyError, ValueError, TypeError):
+                continue
+
+        for d in _stream_records(self.log_v2, off_v2):
+            try:
+                if "message" in d:
+                    att = A.AttestationV2.from_dict(d)
+                    if att.key != self.key:
+                        continue
+                    self._apply_v2((att.base, att.quote, att.precision), att.time, att.price, att.beacon)
+                elif str(d.get("key", "")).lower() == self.key.hex() and "price" in d and "time" in d:
+                    prec = int(d.get("precision", self.precision))
+                    beacon = bytes.fromhex(str(d.get("beacon") or "00" * 32))
+                    if "base" in d and "quote" in d:
+                        b, q = bytes.fromhex(d["base"]), bytes.fromhex(d["quote"])
+                        if len(b) == 32 and len(q) == 32:
+                            self._apply_v2((b, q, prec), int(d["time"]), int(d["price"]), beacon)
+                    else:
+                        m = canonical(d.get("market", ""))
+                        pk = self._market_to_pair.get(m)
+                        if pk is not None and prec == self.precision:
+                            self._apply_v2(pk, int(d["time"]), int(d["price"]), beacon)
+            except (KeyError, ValueError, TypeError):
+                continue
 
     # -------------------------------------------------------------- signing
 
@@ -529,9 +761,36 @@ class Signer:
                 self._flat[m] = (p, n + 1 if p == last else 1)
             frozen = bool(prices) and all(self._flat[m][1] >= self.flat_rounds
                                           for m in prices)
-        observed = getattr(self.source, "observed_at", lambda: 0)()
-        ts = int(observed or time.time())
+        now = time.time()
+        has_observed = hasattr(self.source, "observed_at")
+        per_market_obs = (isinstance(self.source, F.HttpPriceSource)
+                          and "observed_at" not in self.source.__dict__)
+        shared_observed = (self.source.observed_at()
+                           if (has_observed and not per_market_obs) else None)
+
+        def resolve_ts(market):
+            if not has_observed:
+                t = int(now)
+            else:
+                obs = (self.source.observed_at(market, self.aliases)
+                       if per_market_obs else shared_observed)
+                if (obs is None or isinstance(obs, bool)
+                        or not isinstance(obs, (int, float))
+                        or not math.isfinite(float(obs)) or float(obs) <= 0):
+                    raise RuntimeError("the price source reported no valid observation timestamp")
+                if float(obs) > now + F.CLOCK_TOLERANCE:
+                    raise RuntimeError(
+                        f"the feed's timestamp ({int(float(obs))}) is "
+                        f"{int(float(obs) - now)}s ahead of local clock "
+                        f"(tolerance {int(F.CLOCK_TOLERANCE)}s); refusing a future timestamp")
+                t = int(float(obs))
+            if not (0 < t <= 0xFFFFFFFF):
+                raise RuntimeError(f"timestamp {t} is outside 32-bit range")
+            return t
+
         signed = 0
+        state_dirty = False
+        v2_append_failed = False
         for m in self.markets:
             if m in errors:
                 continue
@@ -541,41 +800,76 @@ class Signer:
                         f"the feed has returned the same price for every market "
                         f"for {self.flat_rounds} rounds; a price nobody observed "
                         f"is not signed")
+                ts = resolve_ts(m)
                 price = prices[m]
                 self._jump_guard(m, price)
+                prev = self._latest_of(m)
+                prev_beacon = self._beacon_of(m)
                 again = False
-                if self.latest.get(m) == (ts, price):
-                    if self.signed_beacon.get(m, self.beacon) == self.beacon:
+                if prev == (ts, price):
+                    if prev_beacon == self.beacon:
                         continue       # this observation is already signed
                     # Signed, but under the beacon just rotated away: the same
                     # observation again in format 2 only, so the newest record
                     # names a beacon a contract can still point at.
                     again = True
-                if self.latest.get(m, (0, 0))[0] > ts:
+                if prev is not None and prev[0] > ts:
                     raise RuntimeError(
                         f"the feed's time went backwards ({ts} after "
-                        f"{self.latest[m][0]}); not signing a price older than "
+                        f"{prev[0]}); not signing a price older than "
                         f"one already published")
-                if m in self.latest and self.latest[m][0] == ts and self.latest[m][1] != price:
+                if prev is not None and prev[0] == ts and prev[1] != price:
                     raise RuntimeError(
                         f"already signed {m} at time {ts} at price "
-                        f"{self.latest[m][1]}; the feed now says {price} for the "
+                        f"{prev[1]}; the feed now says {price} for the "
                         f"same time. Two prices for one pair and time are a "
                         f"conflict that slashes this oracle's bond, so the second "
                         f"is not signed")
                 v1, v2 = self.sign_one(m, ts, price)
                 if again:
                     v1 = None
+                pk = self._pair_key(m)
                 if v2 is not None:
-                    append_line(self.log_v2, v2.to_json(market=m))
+                    # Record the format-2 signature in memory BEFORE writing
+                    # `log_v2`: holding an unwritten observation in memory is
+                    # fail-safe, whereas if `append_line` writes bytes to disk
+                    # and then raises (e.g. `fsync` failure), `_v2_records` and
+                    # `latest` already carry it, and `v2_append_failed` skips
+                    # advancing `.state` past the partial round so a restart
+                    # rescans from the last clean offset.
+                    if pk is not None:
+                        self._apply_v2(pk, ts, price, self.beacon)
+                    self.latest[m] = (ts, price)
+                    self.signed_beacon[m] = self.beacon
+                    self.signed_at[m] = time.time()
+                    self._jump.pop(pk, None)
+                    self._jump.pop(m, None)
+                    state_dirty = True
+                    try:
+                        append_line(self.log_v2, v2.to_json(market=m))
+                    except Exception:
+                        v2_append_failed = True
+                        raise
                 if v1 is not None:
+                    if v2 is None:
+                        self._apply_v1(m, self.price_scale, ts, price)
+                        self.latest[m] = (ts, price)
+                        self.signed_beacon[m] = self.beacon
+                        self.signed_at[m] = time.time()
+                        self._jump.pop(m, None)
+                        state_dirty = True
                     append_line(self.log_v1, A.v1_line(v1))
-                self.latest[m] = (ts, price)
-                self.signed_beacon[m] = self.beacon
-                self.signed_at[m] = time.time()
+                    if v2 is not None:
+                        self._apply_v1(m, self.price_scale, ts, price)
+                        state_dirty = True
                 signed += 1
             except Exception as e:                 # noqa: BLE001 - reported
                 errors[m] = f"{type(e).__name__}: {e}"
+        if state_dirty and not v2_append_failed:
+            try:
+                self._save_state()
+            except OSError as e:
+                say(f"warning: cannot write {self.state_path}: {e}")
         self._report(errors, source_error, frozen)
         self.last_round = time.time()
         self.write_status()
@@ -584,14 +878,21 @@ class Signer:
     def _jump_guard(self, market, price):
         if not self.max_jump:
             return
-        ref = self.latest.get(market, (0, 0))[1]
+        jkey = self._pair_key(market) or market
+        prev = self._latest_of(market)
+        ref = prev[1] if prev is not None else 0
         if ref <= 0 or abs(price - ref) <= self.max_jump * ref:
+            self._jump.pop(jkey, None)
             self._jump.pop(market, None)
             return
-        held, n = self._jump.get(market, (None, 0))
-        n = n + 1 if (held is not None
-                      and abs(price - held) <= self.max_jump * max(held, 1)) else 1
-        self._jump[market] = (price, n)
+        anchor, n = self._jump.get(jkey, self._jump.get(market, (None, 0)))
+        if anchor is not None and abs(price - anchor) <= self.max_jump * max(anchor, 1):
+            n += 1
+        else:
+            anchor, n = price, 1
+        self._jump[jkey] = (anchor, n)
+        if jkey != market:
+            self._jump[market] = (anchor, n)
         if n < self.jump_rounds:
             raise RuntimeError(
                 f"the price moved from {ref} to {price} "
@@ -599,6 +900,7 @@ class Signer:
                 f"allows in one step; held {n} of {self.jump_rounds} rounds "
                 f"before it is believed. A feed that changed units looks exactly "
                 f"like this")
+        self._jump.pop(jkey, None)
         self._jump.pop(market, None)
 
     def _report(self, errors, source_error, frozen):
