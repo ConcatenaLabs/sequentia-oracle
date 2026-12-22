@@ -8,6 +8,7 @@ turns two of those into a pair's integer price with `quote_price`.
 """
 
 import json
+import math
 import time
 
 # ------------------------------------------------------------------ pricing
@@ -161,10 +162,15 @@ class BulkHttpPriceSource(PriceSource):
             self.clock_skew = skew
         if not isinstance(data, dict):
             raise ValueError(f"{self.url} did not return an object")
-        meta = data.get("_meta") or {}
+        now = time.time()
+        meta = data.get("_meta")
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError(f"{self.url} `_meta` is not an object")
+        raw_updated = (meta or {}).get("updated")
+        updated = _check_updated(raw_updated, self.url, now) if raw_updated is not None else 0.0
         self._snapshot = {k.lower(): v for k, v in data.items()}
-        self._fetched = time.time()
-        self._updated = float(meta.get("updated") or 0) if isinstance(meta, dict) else 0.0
+        self._fetched = now
+        self._updated = updated
 
     def reference_price(self, symbol: str) -> float:
         # No fetching from here. The round takes one snapshot and prices every
@@ -172,11 +178,14 @@ class BulkHttpPriceSource(PriceSource):
         # against feeds that moved between them.
         if not self._fetched:
             raise ValueError(f"{self.url} has not been read yet")
-        age = time.time() - self._fetched
+        now = time.time()
+        age = now - self._fetched
         if self.max_age and age > self.max_age:
             raise ValueError(
                 f"{self.url} was last read {int(age)}s ago (limit "
                 f"{int(self.max_age)}s); refusing to sign a stale snapshot")
+        if self._updated:
+            _check_updated(self._updated, self.url, now)
         if self.feed_max_age and not self._updated:
             # ASKED FOR and unanswerable. `feed_max_age` is off unless an
             # operator sets it, because a feed is not obliged to publish
@@ -196,7 +205,7 @@ class BulkHttpPriceSource(PriceSource):
                 f"feed that publishes it, or remove `feed_max_age` (it is off "
                 f"by default) to sign without the check.")
         if self.feed_max_age and self._updated:
-            fed = time.time() - self._updated
+            fed = now - self._updated
             if fed > self.feed_max_age:
                 raise ValueError(
                     f"{self.url} last updated its own prices {int(fed)}s ago "
@@ -214,13 +223,19 @@ class BulkHttpPriceSource(PriceSource):
         if isinstance(row, bool):
             raise ValueError(f"{symbol} is a boolean in {self.url}, not a price")
         if isinstance(row, (int, float)):
-            return float(row)
-        if self.field not in row:
+            val = float(row)
+            if not math.isfinite(val):
+                raise ValueError(f"{symbol} is not a finite number in {self.url}")
+            return val
+        if not isinstance(row, dict) or self.field not in row:
             raise KeyError(f"{symbol} has no '{self.field}' field: {row}")
         if isinstance(row[self.field], bool):
             raise ValueError(f"{symbol}'s '{self.field}' is a boolean in "
                              f"{self.url}, not a price")
-        return float(row[self.field])
+        val = float(row[self.field])
+        if not math.isfinite(val):
+            raise ValueError(f"{symbol}'s '{self.field}' is not a finite number in {self.url}")
+        return val
 
 
 # How far this machine's clock may sit from a feed's before an attestation
@@ -228,6 +243,22 @@ class BulkHttpPriceSource(PriceSource):
 CLOCK_TOLERANCE = 60.0
 # The most a feed may say in one answer. A price is a few bytes.
 FEED_MAX_BYTES = 1_000_000
+
+
+def _check_updated(raw, url: str, now: float | None = None) -> float:
+    """Validate a feed's self-reported `updated` Unix timestamp and refuse any
+    timestamp more than CLOCK_TOLERANCE ahead of `now`."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{url} published an invalid `updated` timestamp: {raw!r}")
+    ts = float(raw)
+    if not math.isfinite(ts) or ts <= 0:
+        raise ValueError(f"{url} published an invalid `updated` timestamp: {raw!r}")
+    now = time.time() if now is None else now
+    if ts > now + CLOCK_TOLERANCE:
+        raise ValueError(
+            f"{url} claims prices from {int(ts - now)}s in the future "
+            f"(tolerance {int(CLOCK_TOLERANCE)}s); refusing a future timestamp")
+    return ts
 
 
 def check_feed_url(url: str, insecure: bool = False) -> None:
@@ -296,50 +327,102 @@ class HttpPriceSource(PriceSource):
         # so has a different shape of the same question.
         self.max_age = max_age
         self._cache = {}
+        self._observed = {}
         self._fetched = 0.0
         self.clock_skew = None
 
-    def observed_at(self) -> float:
-        return self._fetched
+    def refresh(self) -> None:
+        self._observed = {}
+
+    def observed_at(self, market: str | None = None, aliases=None) -> float:
+        """When the prices read in this round were observed: for a two-leg
+        `market`, the newer leg's observation time once both legs have passed
+        freshness and clock-tolerance checks (so a stationary quote asset's
+        older timestamp does not freeze the pair when the base moves); across
+        all read symbols when `market` is omitted; 0.0 when nothing valid was
+        read."""
+        if market is not None:
+            amap = {k.upper(): v for k, v in (aliases or {}).items()}
+            syms = [amap.get(s, s) for s in (p.strip().upper() for p in market.split("/"))]
+            if all(s in self._observed for s in syms):
+                return max(self._observed[s] for s in syms)
+            return 0.0
+        return max(self._observed.values()) if self._observed else 0.0
 
     def reference_price(self, symbol: str) -> float:
         # NOT upper-cased: feed tickers are case-sensitive (the Sequentia demo
         # feed serves `tBTC`, and `TBTC` is a 404).
         url = f"{self.url}/{symbol}"
+        now = time.time()
         hit = self._cache.get(symbol)
-        if hit and self.max_age and (time.time() - hit[0]) <= self.max_age:
-            return hit[1]
+        if hit and self.max_age and (now - hit[0]) <= self.max_age:
+            fetched_at, price, updated = hit
+            if updated is not None:
+                _check_updated(updated, url, now)
+                if self.feed_max_age and (now - updated) > self.feed_max_age:
+                    raise ValueError(
+                        f"{url} was last updated {int(now - updated)}s ago (limit "
+                        f"{int(self.feed_max_age)}s); refusing to sign a stale feed")
+                self._observed[symbol] = updated
+            else:
+                if self.feed_max_age:
+                    raise ValueError(
+                        f"{url} publishes no `updated`, so this oracle cannot check "
+                        f"how old its numbers are -- and feed_max_age asks it to. "
+                        f"Point at a feed that dates its answers, or unset it.")
+                self._observed[symbol] = fetched_at
+            return price
         body, skew = fetch_feed(url, self.timeout)
         data = json.loads(body.decode())
-        self._fetched = time.time()
+        now = time.time()
+        self._fetched = now
         if skew is not None:
             self.clock_skew = skew
         if isinstance(data, bool):
             raise ValueError(f"{url} returned a boolean, not a price")
         if isinstance(data, (int, float)):
-            return float(data)
+            if self.feed_max_age:
+                raise ValueError(
+                    f"{url} publishes no `updated`, so this oracle cannot check "
+                    f"how old its numbers are -- and feed_max_age asks it to. "
+                    f"Point at a feed that dates its answers, or unset it.")
+            price = float(data)
+            if not math.isfinite(price):
+                raise ValueError(f"{url} returned a non-finite price")
+            self._cache[symbol] = (now, price, None)
+            self._observed[symbol] = now
+            return price
+        if not isinstance(data, dict):
+            raise ValueError(f"{url} did not return a price object or number")
         if self.field not in data:
             raise KeyError(f"{url} returned no '{self.field}' field: {data}")
-        # A feed that dates its own answer is taken at its word: re-signing a
-        # price the feed itself says is hours old would put this oracle's
-        # signature and a fresh timestamp on a number nobody stands behind.
-        updated = data.get("updated") if isinstance(data, dict) else None
-        if self.feed_max_age and not updated:
-            # ASKED FOR and unanswerable, exactly as the bulk source treats it.
-            # `feed_max_age` is off unless an operator sets it; having set it,
-            # a feed that dates nothing cannot answer the question, and
-            # "cannot tell" must not be read as "fresh".
-            raise ValueError(
-                f"{url} publishes no `updated`, so this oracle cannot check "
-                f"how old its numbers are -- and feed_max_age asks it to. "
-                f"Point at a feed that dates its answers, or unset it.")
-        if self.feed_max_age and updated:
-            age = time.time() - float(updated)
-            if age > self.feed_max_age:
+        if isinstance(data[self.field], bool):
+            raise ValueError(f"{url} '{self.field}' is a boolean, not a price")
+        # A feed that dates its own answer is taken at its word (checked against
+        # CLOCK_TOLERANCE and feed_max_age); an undated answer is accepted only
+        # when feed_max_age is off, stamped with when this oracle read it.
+        raw_updated = data.get("updated")
+        if raw_updated is None:
+            if self.feed_max_age:
                 raise ValueError(
-                    f"{url} was last updated {int(age)}s ago (limit "
-                    f"{int(self.feed_max_age)}s); refusing to sign a stale feed")
+                    f"{url} publishes no `updated`, so this oracle cannot check "
+                    f"how old its numbers are -- and feed_max_age asks it to. "
+                    f"Point at a feed that dates its answers, or unset it.")
+            updated = None
+            obs_ts = now
+        else:
+            updated = _check_updated(raw_updated, url, now)
+            if self.feed_max_age:
+                age = now - updated
+                if age > self.feed_max_age:
+                    raise ValueError(
+                        f"{url} was last updated {int(age)}s ago (limit "
+                        f"{int(self.feed_max_age)}s); refusing to sign a stale feed")
+            obs_ts = updated
         price = float(data[self.field])
-        self._cache[symbol] = (time.time(), price)
+        if not math.isfinite(price):
+            raise ValueError(f"{url} '{self.field}' is not a finite number")
+        self._cache[symbol] = (now, price, updated)
+        self._observed[symbol] = obs_ts
         return price
 
