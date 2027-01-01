@@ -29,6 +29,8 @@ jobs:
         run: python3 tests/test_attestation.py
       - name: perpetual market attestations
         run: python3 tests/test_perp_format3.py
+      - name: beacon pool, quorum coordinator, and equivocation detector
+        run: python3 tests/test_perp_coordinator.py
       - name: the signer
         run: python3 tests/test_signer.py
       - name: the bond and the watcher
