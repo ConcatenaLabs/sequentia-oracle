@@ -509,9 +509,15 @@ class Equivocations(unittest.TestCase):
         self.assertIsNone(self.d.observe_vote(two, two.sign(SECRETS[1])))
         evidence = self.d.observe_vote(two, v2)
         self.assertEqual(evidence, K.Equivocation(
-            K.STEP, KEYS[0], ("t_prev", one.chain_id, one.committee_hash, one.epoch, STEP),
+            K.STEP, KEYS[0], ("t_prev", one.chain_id, one.committee_hash, STEP),
             (one.message(), v1[1]), (two.message(), v2[1])))
         self.assertTrue(evidence.verify() and evidence.bond_slashable)
+        # Cross-epoch conflicting vote at the same (chain_id, committee_hash, step) is also slashable.
+        other_epoch = checkpoint(epoch=one.epoch + 1)
+        ev_epoch = self.d.observe_vote(other_epoch, other_epoch.sign(SECRETS[0]))
+        self.assertIsNotNone(ev_epoch)
+        self.assertEqual(ev_epoch.slot, ("t_prev", one.chain_id, one.committee_hash, STEP))
+        self.assertTrue(ev_epoch.verify() and ev_epoch.bond_slashable)
         later = checkpoint(STEP + 60, fund=2)
         self.assertIsNone(self.d.observe_vote(later, later.sign(SECRETS[0])))
 
@@ -548,12 +554,16 @@ class Equivocations(unittest.TestCase):
         self.assertIsNotNone(ev_beacon)
         self.assertEqual((ev_beacon.slot, ev_beacon.bond_slashable), (("seq_no", 5), False))
 
-        # Checkpoint votes for different epochs at the same step do not conflict.
+        # Checkpoint votes for different epochs at the same (chain_id, committee_hash, step) conflict
+        # to match on-chain SLASH_QC in seqdex/oracle-bond-v2.
         d3 = K.EquivocationDetector(KEYS)
         cp1 = checkpoint(STEP, fund=1)
         cp2 = K.Checkpoint(cp1.chain_id, cp1.committee_hash, cp1.epoch + 1, cp1.step, cp1.anchors)
         self.assertIsNone(d3.observe_vote(cp1, cp1.sign(SECRETS[0])))
-        self.assertIsNone(d3.observe_vote(cp2, cp2.sign(SECRETS[0])))
+        ev_cross = d3.observe_vote(cp2, cp2.sign(SECRETS[0]))
+        self.assertIsNotNone(ev_cross)
+        self.assertEqual(ev_cross.slot, ("t_prev", cp1.chain_id, cp1.committee_hash, STEP))
+        self.assertTrue(ev_cross.verify() and ev_cross.bond_slashable)
 
         # QuorumCoordinator retains earlier certified steps for cert_for.
         c = K.QuorumCoordinator(KEYS, SERVED, chain_id=CHAIN, epoch=7)
