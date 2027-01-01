@@ -134,7 +134,13 @@ def _read_url(url, start, limit, timeout):
                    lambda: W._close_sockets(sockets))
 
 
+_reading_lock = threading.Lock()
+_reading = set()                                     # paths whose reader has not returned
+
+
 def _read_path(path, start, limit, timeout):
+    key, ran = os.path.abspath(path), []
+
     def work(deadline):
         # O_NONBLOCK, so that opening a FIFO returns and the check refuses it.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -152,7 +158,29 @@ def _read_path(path, start, limit, timeout):
             return bytes(out)
         finally:
             os.close(fd)
-    return _within(timeout, path, work)
+
+    def release():
+        with _reading_lock:
+            _reading.discard(key)
+
+    def guarded(deadline):
+        ran.append(True)
+        try:
+            return work(deadline)
+        finally:
+            release()
+
+    # A stalled disk keeps its one reader: another would only hang beside it.
+    with _reading_lock:
+        if key in _reading:
+            raise TimeoutError(f"{path} previous read still blocked")
+        _reading.add(key)
+    try:
+        return _within(timeout, path, guarded)
+    except RuntimeError:
+        if not ran:                                  # the thread itself could not start
+            release()
+        raise
 
 
 def read_new(source, cursor, *, max_bytes=MAX_BYTES, timeout=W.DEFAULT_TIMEOUT):

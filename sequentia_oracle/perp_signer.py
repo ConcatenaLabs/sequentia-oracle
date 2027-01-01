@@ -742,6 +742,7 @@ class PerpSigner:
         log, beacon_log, state = _paths(cfg)
         self.journal = Journal(state, {"rounds": log, "beacon": beacon_log}, follows=self._follows)
         self._keyfile, self._marker = os.path.abspath(cfg["keyfile"]), _marker(cfg)
+        self._marker_synced = False                  # the marker's name may not be on disk yet
         self._log_lock = log + ".lock"
         self._locks = []
         self.core = None
@@ -801,6 +802,9 @@ class PerpSigner:
         """Remember beside the key that it has a state, before a log shows it."""
         if not os.path.lexists(self._marker):
             write_durable(self._marker, self.key.hex() + "\n")
+        elif not self._marker_synced:
+            _sync_dir(self._marker)                  # the write may have failed at just this
+        self._marker_synced = True
 
     def _follows(self, old, new, lines):
         """Raise ValueError unless one tick after `old` commits `new` with `lines`."""
@@ -889,9 +893,8 @@ class PerpSigner:
                     # A published rotation moves any coin at its program, so a
                     # stranger can move one early or to a program already left.
                     core.pool.write_off(outpoint)
-                    say(f"{name} moved out of turn; written off")
-                else:
-                    core.pool.rotated(outpoint, event["new_txid"], event["input_index"], program, now)
+                    return f"{name} moved out of turn; written off"
+                core.pool.rotated(outpoint, event["new_txid"], event["input_index"], program, now)
         except (ValueError, KeyError, TypeError) as e:
             core.pool.write_off(outpoint)
             return f"{name} written off: its {kind} event does not fit ({type(e).__name__}: {e})"
@@ -913,6 +916,8 @@ class PerpSigner:
                 if line.strip():
                     trouble = self._apply_event(core, json.loads(line), now) or trouble
                 core.events += len(line) + 1
+            if _size(self.events_path) > core.events:
+                trouble = trouble or f"{self.events_path} has an incomplete line at byte {core.events}"
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             trouble = f"{self.events_path} stopped at byte {core.events} ({type(e).__name__}: {e})"
         return core.events != start, trouble

@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -467,6 +468,43 @@ class SignerBeacons(Offline):
         self.assertEqual(s.errors, {})
         self.assertEqual(s.core.pool.coin((txid(901), 0)).program.hex(), line["to"])
 
+    def test_a_rotation_out_of_turn_skips_the_tick(self):
+        s = self.signer()
+        s.tick()
+        self.clock.now += 30
+        s.tick()
+        line = self.rotations()[0]
+        coin = {"txid": line["coins"][0][0], "vout": line["coins"][0][1]}
+        self.confirm(coin | {"event": "aborted"},     # active again, and then moved all the same
+                     coin | {"event": "rotated", "new_txid": txid(901), "input_index": 0, "program": line["to"]})
+        self.clock.now = T0 + 60                      # a batch is due and a minute is unsigned
+        self.assertTrue([c for c in s.core.pool.coins(U.ACTIVE) if c.due > self.clock.now])
+        self.assertEqual((s.tick(), set(s.errors)), (0, {"events"}))
+        self.assertIn("moved out of turn; written off", s.errors["events"])
+        self.assertEqual(s.core.pool.coin((coin["txid"], coin["vout"])).state, U.SPENT)
+        self.assertEqual((len(self.log()), len(self.rotations())), (1, 1))
+        self.assertEqual((s.tick(), s.errors), (1, {}))
+        self.assertEqual((len(self.log()), len(self.rotations())), (2, 2))
+
+    def test_an_unterminated_event_stops_the_signer_until_it_is_whole(self):
+        s = self.signer()
+        s.tick()
+        events = Path(self.base, "1", "events.log")
+        self.confirm({"event": "spent", "txid": txid(1), "vout": 0})
+        whole = events.read_bytes()
+        events.write_bytes(whole + b'{"event": "spent", "txid": "%s", "vout": 0}' % txid(2).encode())
+        self.clock.now += 60                          # a batch is due and a minute is unsigned
+        for _ in range(2):
+            self.assertEqual((s.tick(), set(s.errors), s.core.events), (0, {"events"}, len(whole)))
+            self.assertIn(f"incomplete line at byte {len(whole)}", s.errors["events"])
+            self.assertEqual((len(self.log()), self.rotations()), (1, []))
+        self.assertEqual(s.core.pool.coin((txid(1), 0)).state, U.SPENT)
+        self.assertNotEqual(s.core.pool.coin((txid(2), 0)).state, U.SPENT)
+        with open(events, "ab") as f:
+            f.write(b"\n")
+        self.assertEqual((s.tick(), s.errors, len(self.rotations())), (1, {}, 1))
+        self.assertEqual(s.core.pool.coin((txid(2), 0)).state, U.SPENT)
+
     def test_an_event_that_cannot_be_applied_stops_the_signer_there(self):
         s = self.signer()
         s.tick()
@@ -742,6 +780,35 @@ class SignerRestart(Offline):
         os.unlink(state + ".tmp")
         os.unlink(cfg["keyfile"])
         self.assertRaises(SystemExit, S.load_key, cfg, create=True)
+
+    def test_the_marker_is_on_disk_before_a_pending_log_is_flushed(self):
+        apart = os.path.join(self.base, "apart")
+        os.makedirs(apart)
+        log = os.path.join(apart, "rounds.log")
+        where = {"log": log, "beacon_log": os.path.join(apart, "beacon.log"), "state": log + ".state"}
+        s = self.signer(**where)
+        keys, real, synced, failing = os.path.join(self.base, "1"), S._sync_dir, [], True
+
+        def sync(path):
+            home = os.path.dirname(os.path.abspath(path))    # the directory that _sync_dir syncs
+            if home == keys:
+                synced.append(os.path.exists(log))
+                if failing:
+                    raise OSError("disk")
+            real(path)
+        with mock.patch.object(S, "_sync_dir", sync):
+            self.assertRaises(OSError, s.tick)        # committed, and the marker has its name
+            self.assertTrue(os.path.exists(s._marker))
+            self.assertRaises(OSError, s.tick)        # the same process tries again
+            s.close()
+            for tries in (3, 4):                      # and so does each restart
+                self.assertRaises(OSError, self.signer, **where)
+                self.assertEqual((synced, records(log)), ([False] * tries, []))
+            failing = False
+            s = self.signer(**where)
+            self.assertEqual((synced, [r["seq_no"] for r in records(log)]), ([False] * 5, [1]))
+            self.clock.now += 60
+            self.assertEqual((s.tick(), len(synced)), (1, 5))    # once confirmed, not again
 
     def test_a_planted_link_is_not_written_through(self):
         target, path = Path(self.base, "precious"), os.path.join(self.base, "file")
@@ -1174,6 +1241,43 @@ class Reading(Offline):
         Path(path).write_bytes(b"a\n")
         with mock.patch.object(W.os, "pread", lambda *_: time.sleep(1)):
             self.assertRaises(TimeoutError, W.read_new, path, {}, timeout=0.1)
+
+    def test_a_stalled_reader_is_the_only_one_for_its_path(self):
+        path = os.path.join(self.base, "log")
+        Path(path).write_bytes(b"a\n")
+        resume, threads, opened = threading.Event(), [], []
+        self.addCleanup(resume.set)
+        thread, open_, pread = threading.Thread, os.open, os.pread
+
+        def start(**kw):
+            threads.append(thread(**kw))
+            return threads[-1]
+
+        def count(name, *args):
+            opened.append(name)
+            return open_(name, *args)
+
+        def stall(*args):
+            resume.wait(60)
+            return pread(*args)
+        with mock.patch.object(W.threading, "Thread", start), mock.patch.object(W.os, "open", count), \
+                mock.patch.object(W.os, "pread", stall):
+            with self.assertRaisesRegex(TimeoutError, "exceeded"):
+                W.read_new(path, {}, timeout=0.5)
+            for name in (path, path, os.path.relpath(path)):
+                began = time.monotonic()
+                with self.assertRaisesRegex(TimeoutError, "previous read still blocked"):
+                    W.read_new(name, {}, timeout=30)
+                self.assertLess(time.monotonic() - began, 5)
+                self.assertEqual((len(threads), opened), (1, [path]))
+            resume.set()
+            threads[0].join(30)
+            self.assertFalse(threads[0].is_alive())
+            self.assertEqual(W.read_new(path, {}, timeout=30)[0], [b"a"])
+            self.assertEqual((len(threads), opened), (2, [path] * 2))
+        with mock.patch.object(thread, "start", side_effect=RuntimeError("no thread")):
+            self.assertRaises(RuntimeError, W.read_new, path, {})
+        self.assertEqual(W.read_new(path, {})[0], [b"a"])    # a reader that never ran blocks nothing
 
     def test_urls(self):
         body = b"a\nbb\nccc\n"
