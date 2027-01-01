@@ -270,15 +270,22 @@ with a key of its own, and shares no file with it.
 
     sequentia-oracle-perp-signer --config perp-signer.json --create-key     # make the key, print its public key
     sequentia-oracle-perp-signer --config perp-signer.json --print-pubkey
-    sequentia-oracle-perp-signer --config perp-signer.json --once           # one pass; exit 2 if anything was refused
+    sequentia-oracle-perp-signer --config perp-signer.json --once           # one pass
     sequentia-oracle-perp-signer --config perp-signer.json                  # until SIGINT or SIGTERM
 
-Make the key first: `committee` must list it. A key file that the group or
-others can read or write is refused.
+Make the key first: `committee` must list it. `--create-key --once` makes the
+key and goes on to one pass, which works only once `committee` lists that key.
+A key file that the group or others can read or write is refused: its mode is
+0600, or 0400. The signer locks the key file and the state file themselves, so
+a second signer on either is refused whatever its other paths are.
+
+`--once` exits 2 if anything was refused, and also when a market had no usable
+observation, even though the round was then signed with that market halted. Its
+output has `signed` and `errors`.
 
 | Key | Default | What |
 |---|---|---|
-| `keyfile` | required | the secret key, 64 hex characters, mode 0600 |
+| `keyfile` | required | the secret key, 64 hex characters, mode 0600. The signer keeps `keyfile` with `.initialized` added beside it (below) |
 | `committee` | required | the seven x-only keys in committee order, this one among them |
 | `chain_id`, `epoch` | required | as checkpoints carry them: 64 hex characters, and an integer |
 | `seq_asset` | required | the issued SEQ asset id, as the node prints it |
@@ -287,7 +294,7 @@ others can read or write is refused.
 | `certs` | none | the watcher's `perp-certs.log`, a path or a URL. Without it funding never accrues and a futures roll never advances |
 | `log`, `beacon_log` | `perp-rounds.log`, `perp-beacon.log` beside the key | what to publish |
 | `state` | `log` with `.state` added | back it up with the key, and never restore an old copy |
-| `poll`, `max_age`, `timeout` | 5, 120, 10 | seconds: between passes, the oldest minute to sign (0 for any), and for one read |
+| `poll`, `max_age`, `timeout` | 5, 120, 10 | seconds: between passes, the oldest minute to sign (0 for any), and for one read. A source that stops is reported once its minute is older than `max_age` |
 
 ### The snapshot
 
@@ -336,6 +343,14 @@ result from `events`, one object a line:
     {"event": "aborted",   "txid": ..., "vout": ...}
     {"event": "spent",     "txid": ..., "vout": ...}
 
+Events apply in order, and the signer signs and rotates nothing while one is
+unread. It waits at the first line that is not an event, or that names a coin
+the pool does not have, and says at which byte. Correct the file from that byte
+on; never change what comes before. An event that names a coin of the pool but
+does not fit it, such as a rotation this key never signed, writes the coin off,
+and signing goes on at the next pass. An event for a coin that is already spent
+changes nothing.
+
 Each round names the program of the free coin that stays longest, and sets that
 coin aside (`beacon_coin` in the record). A coin that is spent, rotating, due or
 already set aside is never chosen. With none left, nothing is signed.
@@ -345,9 +360,21 @@ already set aside is never chosen. With none left, nothing is signed.
 The state file is replaced before a log is appended, and holds the new lines.
 After a crash the same bytes are published, or nothing was ever signed. The
 signer refuses to start when the state is missing, corrupt or older than a log,
-or when a log was cut or edited: signing on from there could put two roots on
-one sequence. A log may be moved away whole while the signer is stopped, and a
-new one begins.
+or when a log was moved, cut or edited: signing on from there could put two
+roots on one sequence. If a write fails while it runs, the next pass starts
+again from the state file, never from memory.
+
+A crash in the middle of a commit can leave the new state beside the old one,
+with `.tmp` added. If it is whole and exactly one pass later, the signer
+finishes that commit when it starts. Otherwise it refuses to start, because the
+file may hold signatures. Look at both files. If the state is the newest one and
+the `.tmp` file is only cut short, nothing in it was published, and it can be
+moved away.
+
+The first commit also makes `keyfile.initialized` beside the key. With it there,
+a signer whose state and logs are both gone refuses to start at sequence 1.
+Restore them. Delete the file only for a key that never published anything. A
+key restored on another machine needs its state, its logs and this file too.
 
 ## The format-3 watcher
 
@@ -364,18 +391,21 @@ nothing.
 | `perp-certs.log` | each `QuorumStepCert`. Publish it: the signers' `certs` reads it |
 | `perp-conflicts.log` | two signed messages that conflict, and whether the bond covers them |
 | `perp-slashes.log` | a slash transaction for each bonded coin of a faulty signer |
-| `perp-evidence.log.N` | the signed messages of the last `retain_days`, about 35 MB a day |
+| `perp-evidence.log.N` | every signed message, or those of the last `retain_days`; about 35 MB a day |
+
+Never move or cut these files: the watcher refuses to go on when one is shorter
+than its state says.
 
 | Key | Default | What |
 |---|---|---|
 | `committee`, `chain_id`, `epoch`, `seq_asset` | required | as the signers have them |
-| `signers` | required | seven of `{"name", "logs": [...], "bonds": [...]}` in committee order. A log is a path or a URL |
+| `signers` | required | seven of `{"name", "logs": [...], "bonds": [...]}` in committee order. A log is the path of a regular file, or a URL whose server honours `Range` with a 206 |
 | `state`, `output` | required, beside `state` | the state file, and where the logs above go |
 | `pay_to` | required with a bond | the presenter's scriptPubKey in hex |
-| `fee_atoms` | 0 | a fee in the bond's asset, out of the presenter's share |
+| `fee_atoms` | 0 | a fee in the bond's asset, out of the presenter's share. Leave it at 0 unless nodes take that asset for fees: a wallet then adds the fee (below). A coin too small to pay it is slashed without it |
 | `interval`, `timeout`, `max_bytes` | 10, 20, 8388608 | seconds between rounds, and the bounds of one read of one log |
 | `max_age` | 900 | seconds after which an observation or a vote no longer counts for a quorum. 0 for never |
-| `retain_days` | 7 | how long evidence is kept. 0 for ever. A conflict published later than this is missed, so keep it above the bond's notice if memory allows |
+| `retain_days` | none | how many days evidence is kept. None, or `null`, keeps it for ever. Pruning a message before the signer's bond expires can forfeit the slash, since a conflict published later finds nothing to meet. If memory forces a limit, keep it above the bond's notice. 0 does not turn pruning off: it forgets everything already past |
 | `seqc`, `bond_source`, `genesis` | none | run the bond program on each slash (below) |
 
 A bond is `{"asset", "notice", "receipt_cmr", "coins"}`: its terms under

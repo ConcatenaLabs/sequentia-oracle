@@ -36,5 +36,7 @@
   "state": "/var/lib/sequentia-oracle-perp-watcher/state.json",
   "output": "/var/lib/sequentia-oracle-perp-watcher",
   "_pay_to_note": "The scriptPubKey, in hex, that receives the presenter's 5%.",
-  "pay_to": "00140000000000000000000000000000000000000000"
+  "pay_to": "00140000000000000000000000000000000000000000",
+  "_retain_days_note": "null keeps all evidence. Pruning a message before the signer's bond expires can forfeit the slash of a conflict published later.",
+  "retain_days": null
 }

@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -217,6 +218,36 @@ class SignerRounds(Offline):
         self.assertEqual((openings[0][0].mark, openings[0][0].twap60), (160 * F.E8, 1325 * F.E8 // 10))
         self.assertEqual(openings[1][0].flags, P.SESSION_OPEN | P.FEED_HALTED)    # no samples given
 
+    def test_a_source_that_stops_is_reported(self):
+        frozen = mock.Mock(flat_samples=True, snapshot=lambda now: {"step": T0, "markets": markets()})
+        s = self.signer(source=frozen, max_age=120)
+        self.assertEqual(s.tick(), 1)
+        self.clock.now = T0 + 120
+        self.assertEqual((s.tick(), "round" in s.errors), (0, False))
+        for age in (121, 126):
+            self.clock.now = T0 + age
+            self.assertEqual(s.tick(), 0)
+            self.assertIn("max_age", s.errors["round"])
+        self.assertEqual(self.stderr.getvalue().count("max_age"), 1)    # one fault, said once
+        self.assertEqual(len(self.log()), 1)
+
+    def test_a_changed_reason_is_reported(self):
+        s = self.signer()
+        for reason in ("one", "one", "two"):
+            s._report({"round": reason})
+        self.assertEqual(self.stderr.getvalue().count("round: one"), 1)
+        self.assertEqual(self.stderr.getvalue().count("round: two"), 1)
+
+    def test_nothing_is_called_signed_before_it_is(self):
+        s = self.signer(source=Source(self.clock, markets()))
+        s.tick()
+        s.source.observed = markets(**{"ETH-USD": None})
+        self.clock.now += 60
+        with mock.patch.object(s.core.pool.__class__, "reserve", side_effect=S.PoolExhausted("none left")):
+            self.assertEqual(s.tick(), 0)
+        self.assertEqual(set(s.errors), {"round", "ETH-USD"})
+        self.assertNotIn("signed", s.errors["ETH-USD"])
+
     def test_an_unusable_market_is_halted_at_its_last_leaf(self):
         source = Source(self.clock, markets())
         s = self.signer(source=source)
@@ -279,6 +310,60 @@ class SignerKey(Offline):
     def test_a_second_signer_is_refused(self):
         self.signer()
         self.assertRaises(SystemExit, self.signer)
+
+    def test_the_locks_are_on_the_files_themselves(self):
+        cfg = signer_config(self.base, 1)
+        self.signer().tick()
+        for name in os.listdir(os.path.join(self.base, "1")):
+            if name.endswith(".lock"):
+                os.unlink(os.path.join(self.base, "1", name))
+        self.assertRaises(SystemExit, self.signer)
+        other = {"log": os.path.join(self.base, "other.log"), "beacon_log": os.path.join(self.base, "other-beacon.log"),
+                 "state": os.path.join(self.base, "other.state")}
+        link, copy = os.path.join(self.base, "link.key"), os.path.join(self.base, "copy.key")
+        os.link(cfg["keyfile"], link)
+        shutil.copy(cfg["keyfile"], copy)
+        for changes in (other, other | {"keyfile": link},                     # one key under any name
+                        other | {"keyfile": copy, "state": log_path(self.base, 1) + ".state"}):    # one state
+            with self.assertRaisesRegex(SystemExit, "another process holds"):
+                self.signer(**changes)
+
+    def test_the_state_lock_follows_each_commit(self):
+        s = self.signer()
+        state = log_path(self.base, 1) + ".state"
+        for _ in range(2):
+            s.tick()
+            self.assertRaises(SystemExit, S.lock_inode, state)
+            self.clock.now += 60
+        s.close()
+        os.close(S.lock_inode(state))
+
+    def test_the_mode_and_the_key_are_checked_under_the_lock(self):
+        cfg = signer_config(self.base, 1)
+        s = S.PerpSigner(cfg, clock=self.clock)
+        for mode in (0o640, 0o700, 0o604):
+            os.chmod(cfg["keyfile"], mode)
+            self.assertRaises(SystemExit, s.open)
+        os.chmod(cfg["keyfile"], 0o600)
+        Path(cfg["keyfile"]).write_text(SECRETS[1].hex())
+        with self.assertRaisesRegex(SystemExit, "changed while"):
+            s.open()
+        Path(cfg["keyfile"]).write_text(SECRETS[0].hex())
+        with s:
+            self.assertEqual(s.tick(), 1)
+
+    def test_of_two_that_create_the_key_one_does(self):
+        cfg = signer_config(self.base, 1)
+        os.unlink(cfg["keyfile"])
+        real, made = S.S.make_key, []
+
+        def slow(path):
+            made.append(path)
+            time.sleep(0.2)
+            return real(path)
+        with mock.patch.object(S.S, "make_key", slow), ThreadPoolExecutor(4) as pool:
+            keys = list(pool.map(lambda _: S.load_key(cfg, create=True), range(4)))
+        self.assertEqual((len(made), len(set(keys))), (1, 1))
 
     def test_a_lost_key_is_not_replaced(self):
         self.signer().tick()
@@ -370,11 +455,65 @@ class SignerBeacons(Offline):
         line = self.rotations()[0]
         moved = {"event": "rotated", "txid": line["coins"][0][0], "vout": 0, "new_txid": txid(901), "input_index": 0}
         self.confirm(moved | {"program": "cc" * 32})
+        self.clock.now = T0 + 60                      # a batch is due and a minute is unsigned
+        self.assertEqual(s.tick(), 0)
+        self.assertEqual(s.core.pool.coin((moved["txid"], 0)).state, U.SPENT)
+        self.assertEqual((set(s.errors), len(self.rotations())), ({"events"}, 1))
+        self.assertEqual(s.tick(), 1)                 # the coin is settled, so the next pass signs
+        self.assertEqual((s.errors, len(self.rotations())), ({}, 2))
+        good = moved | {"txid": line["coins"][1][0], "program": line["to"]}
+        self.confirm(good, good, moved | {"program": line["to"]})
         s.tick()
-        self.assertEqual(s.core.pool.coin((moved["txid"], 0)).state, U.ROTATING)
-        self.confirm(moved | {"program": line["to"]}, moved | {"program": line["to"]})
-        s.tick()
+        self.assertEqual(s.errors, {})
         self.assertEqual(s.core.pool.coin((txid(901), 0)).program.hex(), line["to"])
+
+    def test_an_event_that_cannot_be_applied_stops_the_signer_there(self):
+        s = self.signer()
+        s.tick()
+        events = Path(self.base, "1", "events.log")
+        self.confirm({"event": "spent", "txid": txid(1), "vout": 0})
+        good = events.read_bytes()
+        self.clock.now += 60
+        for bad in (b"{half\n", b"[]\n", b"\xff\n", b"[" * 100_000 + b"\n",
+                    b'{"event": "odd", "txid": "%s", "vout": 0}\n' % txid(2).encode(),
+                    b'{"event": "spent", "txid": "%s", "vout": 0}\n' % txid(999).encode()):
+            with self.subTest(bad=bad[:20]):
+                events.write_bytes(good + bad + b'{"event": "spent", "txid": "%s", "vout": 0}\n' % txid(3).encode())
+                self.assertEqual((s.tick(), set(s.errors)), (0, {"events"}))
+                self.assertEqual(s.core.events, len(good))
+                self.assertEqual(s.core.pool.coin((txid(1), 0)).state, U.SPENT)    # what came before counts
+                self.assertNotEqual(s.core.pool.coin((txid(3), 0)).state, U.SPENT)
+                self.assertEqual((len(self.log()), self.rotations()), (1, []))
+        s.close()
+        s = self.signer()                             # nor does a restart pass it
+        self.assertEqual((s.tick(), s.core.events), (0, len(good)))
+        events.write_bytes(good + b"\n")              # put right from that byte on; a blank line is no event
+        self.assertEqual((s.tick(), s.errors, s.core.events), (1, {}, len(good) + 1))
+
+    def test_an_unreadable_event_file_stops_the_signer(self):
+        s = self.signer()
+        self.confirm({"event": "spent", "txid": txid(1), "vout": 0})
+        s.tick()
+        self.clock.now += 60
+        events = Path(self.base, "1", "events.log")
+        good, at = events.read_bytes(), s.core.events
+        for name, data in (("shrunk", good[:-5]), ("missing", None), ("an endless line", good + b"x" * 300)):
+            with self.subTest(name), mock.patch.object(S, "EVENTS_MAX_BYTES", 200):
+                events.unlink() if data is None else events.write_bytes(data)
+                self.assertEqual((s.tick(), set(s.errors), s.core.events), (0, {"events"}, at))
+        self.assertEqual((len(self.log()), self.rotations()), (1, []))
+        events.write_bytes(good)
+        self.confirm(*({"event": "spent", "txid": txid(i), "vout": 0} for i in range(2, 5)))
+        with mock.patch.object(S, "EVENTS_MAX_BYTES", 250):
+            self.assertEqual((s.tick(), set(s.errors)), (0, {"events"}))    # not while a spend is unread
+            self.assertEqual((s.tick(), s.errors), (1, {}))
+
+    def test_a_saved_pool_has_the_bounds_of_a_new_one(self):
+        rows = [(txid(i), 0, b"\x01" * 32) for i in range(64)]
+        saved = S.SavedPool(rows, T0, batches=2, tau_rot=2).dump()
+        self.assertEqual(S.SavedPool.load(saved).tau_rot, 2)
+        self.assertRaises(ValueError, S.SavedPool, rows, T0, batches=2, tau_rot=1)
+        self.assertRaises(ValueError, S.SavedPool.load, saved | {"tau_rot": 1})
 
     def test_a_short_pool_is_refused(self):
         cfg = signer_config(self.base, 1)
@@ -464,14 +603,158 @@ class SignerRestart(Offline):
         Path(log).write_bytes(good_log)
         self.assertEqual(self.signer().tick(), 0)
 
-    def test_a_log_moved_away_starts_again(self):
+    def test_a_log_moved_away_or_emptied_is_refused(self):
         log, _ = self.paths()
         s = self.signer()
         s.tick()
+        self.clock.now += 60
+        s.tick()
+        whole = Path(log).read_bytes()
         os.rename(log, log + ".1")
         self.clock.now += 60
+        self.assertRaises(S.JournalError, s.tick)
+        s.close()
+        self.assertRaises(S.JournalError, self.signer)
+        Path(log).touch()
+        self.assertRaises(S.JournalError, self.signer)
+        self.assertEqual(Path(log).read_bytes(), b"")
+        for text in ("", "x\n"):
+            self.assertRaises(S.JournalError, S._append_at, log, 5, text)
+        self.assertEqual(S._append_at(log, 0, ""), 0)
+        Path(log).write_bytes(whole)
+        self.assertEqual(self.signer().tick(), 1)
+        self.assertEqual([r["seq_no"] for r in self.log()], [1, 2, 3])
+
+    def interrupted(self, s, price=150):
+        """The state file that a tick of `s` wrote and a crash kept from its name."""
+        _, state = self.paths()
+        kept, before = [], s.core.seq_no
+        source, s.source = s.source, Source(self.clock, markets(price))
+
+        def crash(tmp, path):
+            kept.append(Path(tmp).read_bytes())
+            raise OSError("crash")
+        with mock.patch.object(S.os, "replace", crash):
+            self.assertRaises(OSError, s.tick)
+        s.source = source
+        self.assertFalse(os.path.exists(state + ".tmp"))
+        self.assertEqual(s.core.seq_no, before)
+        return kept[0]
+
+    def test_a_state_left_before_its_rename_is_finished(self):
+        log, state = self.paths()
+        for first in (True, False):
+            with self.subTest(first=first):
+                s = self.signer()
+                left = self.interrupted(s)
+                s.close()
+                Path(state + ".tmp").write_bytes(left)
+                signed = json.loads(json.loads(left)["logs"]["rounds"]["text"])
+                s = self.signer()                     # offered another price for that minute
+                self.assertFalse(os.path.exists(state + ".tmp"))
+                self.assertEqual((s.tick(), self.log()[-1]), (0, signed))
+                self.assertEqual([r["seq_no"] for r in self.log()], [1] if first else [1, 2])
+                Path(state + ".tmp").write_bytes(Path(state).read_bytes())
+                s.close()
+                s = self.signer()                     # a copy of the state itself changes nothing
+                self.assertEqual((s.tick(), os.path.exists(state + ".tmp")), (0, False))
+                s.close()
+                self.clock.now += 60
+
+    def test_a_leftover_state_that_does_not_follow_is_refused(self):
+        log, state = self.paths()
+        s = self.signer()
+        s.tick()
+        old = Path(state).read_bytes()
+        self.clock.now += 60
+        good = self.interrupted(s)
+        s.tick()
+        self.clock.now += 60
+        later = self.interrupted(s)
+        s.close()
+        now, lines = Path(state).read_bytes(), Path(log).read_bytes()
+
+        def changed(**core):
+            d = json.loads(later)
+            d["data"]["core"].update(core)
+            return json.dumps(d).encode()
+        d = json.loads(later)
+        d["data"]["bound"]["chain_id"] = "88" * 32
+        for name, left in (("empty", b""), ("torn", later[:-40]), ("not an object", b"[]"), ("older", old),
+                           ("another state for a signed minute", good), ("a skipped sequence", changed(seq_no=9)),
+                           ("another minute", changed(step=T0 + 180)), ("another chain", json.dumps(d).encode())):
+            with self.subTest(name):
+                Path(state + ".tmp").write_bytes(left)
+                self.assertRaises(S.JournalError, self.signer)
+                self.assertEqual((Path(state).read_bytes(), Path(log).read_bytes()), (now, lines))
+                self.assertEqual(Path(state + ".tmp").read_bytes(), left)
+        os.unlink(state + ".tmp")
+        Path(self.base, "elsewhere").write_bytes(later)
+        os.symlink(os.path.join(self.base, "elsewhere"), state + ".tmp")
+        self.assertRaises(S.JournalError, self.signer)
+
+    def test_a_commit_that_fails_after_its_rename_is_never_signed_again(self):
+        source = Source(self.clock, markets(100))
+        s = self.signer(source=source)
+        s.tick()
+        _, state = self.paths()
+        self.clock.now += 60
+        real, calls = S._sync_dir, []
+
+        def fail(path):
+            calls.append(path)
+            if len(calls) <= 2:                       # the commit, then the first reload
+                raise OSError("disk")
+            real(path)
+        with mock.patch.object(S, "_sync_dir", fail):
+            self.assertRaises(OSError, s.tick)
+            self.assertEqual((s.core.seq_no, len(self.log())), (1, 1))    # memory is behind the disk
+            committed = json.loads(json.loads(Path(state).read_text())["logs"]["rounds"]["text"])
+            source.observed = markets(300)            # signing again would be another root
+            self.assertRaises(OSError, s.tick)
+            self.assertEqual(len(self.log()), 1)
+            self.assertEqual(s.tick(), 0)
+        self.assertEqual((s.core.seq_no, self.log()[1:]), (2, [committed]))
+        self.clock.now += 60
         self.assertEqual(s.tick(), 1)
-        self.assertEqual([r["seq_no"] for r in self.log()], [2])
+        self.assertEqual([r["seq_no"] for r in self.log()], [1, 2, 3])
+
+    def test_a_signer_that_lost_state_and_logs_is_refused(self):
+        log, state = self.paths()
+        s = self.signer()
+        cfg = signer_config(self.base, 1)
+        marker = cfg["keyfile"] + ".initialized"
+        self.assertFalse(os.path.exists(marker))      # a fresh install needs no flag
+        s.tick()
+        self.assertTrue(os.path.exists(marker))
+        self.clock.now += 60
+        left = self.interrupted(s)
+        s.close()
+        os.unlink(marker)
+        self.signer().close()                         # a state without the file gets one
+        self.assertTrue(os.path.exists(marker))
+        self.assertRaises(S.JournalError, self.signer, state=state + ".new", log=log + ".new")
+        os.unlink(state)
+        os.unlink(log)
+        self.assertRaises(S.JournalError, self.signer)
+        Path(state + ".tmp").write_bytes(left)
+        self.assertRaises(S.JournalError, self.signer)
+        os.unlink(state + ".tmp")
+        os.unlink(cfg["keyfile"])
+        self.assertRaises(SystemExit, S.load_key, cfg, create=True)
+
+    def test_a_planted_link_is_not_written_through(self):
+        target, path = Path(self.base, "precious"), os.path.join(self.base, "file")
+        target.write_text("keep")
+        os.symlink(target, path + ".tmp")
+        S.write_durable(path, "new")
+        self.assertEqual((target.read_text(), Path(path).read_text()), ("keep", "new"))
+        self.assertFalse(os.path.islink(path) or os.path.lexists(path + ".tmp"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with mock.patch.object(S.os, "unlink", side_effect=FileNotFoundError):    # planted just after the unlink
+            os.symlink(target, path + ".tmp")
+            self.assertRaises(FileExistsError, S.write_durable, path, "newer")
+        self.assertEqual((target.read_text(), Path(path).read_text()), ("keep", "new"))
 
     def test_another_chain_is_refused(self):
         self.signer().close()
@@ -724,6 +1007,27 @@ class Equivocations(SevenSigners):
         self.assertEqual((late["burn"]["amount"], late["presenter"]["amount"]), (95, 5))
         self.assertEqual(late["witness"]["STATE"]["value"], "1")
 
+    def test_evidence_is_kept_unless_told_otherwise(self):
+        w = self.watcher()
+        w.round()
+        w.close()
+        self.clock.now += 400 * 86400
+        w = self.watcher()
+        w.round()
+        self.clock.now += W.PRUNE_EVERY + 1
+        w.round()
+        self.assertEqual(len(w.detector.rows()), 14)
+        append(log_path(self.base, 3), self.second_root())        # a year late, and still a slash
+        self.assertEqual(w.round()["slashes"], 1)
+
+    def test_a_window_of_zero_days_is_not_for_ever(self):
+        w = self.watcher(config={"retain_days": 0})
+        w.round()
+        self.assertEqual(len(w.detector.rows()), 14)
+        self.clock.now += W.PRUNE_EVERY + 1
+        w.round()
+        self.assertEqual(w.detector.rows(), [])
+
     def test_old_evidence_is_dropped(self):
         w = self.watcher(config={"retain_days": 1})
         w.round()
@@ -775,13 +1079,25 @@ class Bond(unittest.TestCase):
         self.assertEqual([o.amount for o in T.Tx.parse(slash["tx"]).vout], [950_019, 50_000, 2])
         self.assertTrue(T.Tx.parse(slash["tx"]).vout[2].is_fee)
         other = W.PerpBond(KEYS[1], BOND_ASSET, 0x40049E, bytes(32))
-        for args in ((other, BOND_COIN, fault, pay_to), (bond, BOND_COIN, fault, pay_to, 50_002),
+        for fee, outputs in ((50_001, [950_019, 1, 50_001]), (50_002, [950_019, 50_002]), (2**60, [950_019, 50_002])):
+            slash = W.compose_slash(bond, BOND_COIN, fault, pay_to, fee)    # too small for the fee: none
+            self.assertEqual([o.amount for o in T.Tx.parse(slash["tx"]).vout], outputs)
+            self.assertEqual(slash["fee"], outputs[2] if len(outputs) == 3 else 0)
+        for args in ((other, BOND_COIN, fault, pay_to), (bond, BOND_COIN | {"amount": 1}, fault, pay_to, 5),
                      (bond, BOND_COIN, fault, b""), (bond, BOND_COIN | {"amount": True}, fault, pay_to),
                      (bond, BOND_COIN | {"txid": "ab"}, fault, pay_to),
                      (bond, BOND_COIN | {"state": 2}, fault, pay_to),
                      (bond, BOND_COIN, replace(fault, second=fault.first), pay_to)):
             self.assertRaises(ValueError, W.compose_slash, *args)
         self.assertRaises(ValueError, W.PerpBond, KEYS[2], BOND_ASSET, 144, bytes(32))    # a lock in blocks
+
+    def test_an_anchor_of_another_length_is_refused(self):
+        vote = Q.Checkpoint(CHAIN, Q.committee_digest(KEYS), 7, T0, (Q.Anchor(0, 5),))
+        self.assertIn("Some(", W._vote_value(vote.message(), bytes(64)))
+        for size in (49, 51):
+            row = mock.Mock(message=lambda size=size: bytes(size))
+            with mock.patch.object(W.Checkpoint, "decode", return_value=mock.Mock(epoch=7, anchors=(row,))):
+                self.assertRaises(ValueError, W._vote_value, vote.message(), bytes(64))
 
     def test_satisfy_places_the_witness(self):
         bond = W.PerpBond(KEYS[2], BOND_ASSET, 0x40049E, bytes(32))
@@ -823,6 +1139,42 @@ class Reading(Offline):
             got += lines
         self.assertEqual((got, cursor["offset"]), ([b"ok", b"fine"], len(data)))
 
+    def test_a_log_replaced_inside_an_endless_line_is_read_again(self):
+        lines, cursor = self.read(b"x" * 16, {}, max_bytes=16)
+        self.assertEqual((lines, cursor), ([], {"offset": 16, "inside": True}))
+        self.assertEqual(self.read(b"x" * 16, cursor), ([], cursor))    # the line may still grow
+        self.assertEqual(self.read(b"new\n", cursor), ([b"new"], {"offset": 4, "inside": False}))
+        self.assertEqual(self.read(b"", cursor), ([], {"offset": 0, "inside": False}))
+        self.assertEqual(self.read(b"a line of 15 by\nnext\n", cursor)[0], [b"a line of 15 by", b"next"])
+
+        def gone(request, timeout):
+            if request.get_header("Range") != "bytes=0-15":
+                raise urllib.error.HTTPError(request.full_url, 416, "range", {}, None)
+            return contextlib.nullcontext(mock.Mock(spec=["status", "headers", "read"], status=206, read=body.read,
+                                                    headers={"Content-Range": "bytes 0-3/4"}))
+        body = io.BytesIO(b"new\n")
+        with mock.patch.object(W.W, "_build_tracked_opener", lambda sockets: mock.Mock(open=gone)):
+            self.assertEqual(W.read_new("https://x/log", cursor, max_bytes=16),
+                             ([b"new"], {"offset": 4, "inside": False}))
+
+    def test_only_regular_files_are_read(self):
+        fifo = os.path.join(self.base, "fifo")
+        os.mkfifo(fifo)
+        before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+        for path in (fifo, self.base, "/dev/zero"):
+            began = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                W.read_new(path, {}, timeout=5)
+            self.assertLess(time.monotonic() - began, 4)
+        if before is not None:
+            self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_a_stalled_disk_times_out(self):
+        path = os.path.join(self.base, "log")
+        Path(path).write_bytes(b"a\n")
+        with mock.patch.object(W.os, "pread", lambda *_: time.sleep(1)):
+            self.assertRaises(TimeoutError, W.read_new, path, {}, timeout=0.1)
+
     def test_urls(self):
         body = b"a\nbb\nccc\n"
 
@@ -845,10 +1197,19 @@ class Reading(Offline):
             with mock.patch.object(W.W, "_build_tracked_opener", lambda sockets: server(honours)):
                 lines, cursor = W.read_new("https://x/log", {}, max_bytes=5)
                 self.assertEqual(lines, [b"a", b"bb"])
+                if not honours:                       # never the whole log again for its tail
+                    with self.assertRaisesRegex(ValueError, "answered 200, not 206"):
+                        W.read_new("https://x/log", cursor, max_bytes=5)
+                    continue
                 lines, cursor = W.read_new("https://x/log", cursor, max_bytes=5)
                 self.assertEqual((lines, cursor["offset"]), ([b"ccc"], 9))
                 self.assertEqual(W.read_new("https://x/log", cursor)[0], [])
                 self.assertEqual(W.read_new("https://x/log", {"offset": 99})[0], [b"a", b"bb", b"ccc"])
+        for headers in ({}, {"Content-Range": "bytes 0-4/9"}):
+            wrong = mock.Mock(open=lambda request, timeout: Response(206, body, headers))
+            with mock.patch.object(W.W, "_build_tracked_opener", lambda sockets: wrong):
+                with self.assertRaisesRegex(ValueError, "another range"):
+                    W.read_new("https://x/log", {"offset": 5})
 
     def test_a_stalled_url_times_out(self):
         stalled = mock.Mock(open=lambda request, timeout: time.sleep(1))
@@ -916,6 +1277,18 @@ class Programs(Offline):
         for flag in ("--once", "--print-pubkey", "--create-key"):
             weak = self.run_it("perp-signer", cfg, flag)
             self.assertEqual((weak.returncode, weak.stdout), (1, ""))
+
+    def test_once_with_a_halted_market_signs_and_exits_2(self):
+        self.clock.now = int(time.time()) - 60
+        s = self.signer()
+        s.tick()
+        s.close()
+        cfg = signer_config(self.base, 1, source={"type": "static", "markets": markets(**{"ETH-USD": None})})
+        once = self.run_it("perp-signer", cfg, "--create-key", "--once")
+        key, out = once.stdout.splitlines()
+        self.assertEqual((once.returncode, key, json.loads(out)["signed"]), (2, KEYS[0].hex(), 1))
+        self.assertEqual(list(json.loads(out)["errors"]), ["ETH-USD"])
+        self.assertEqual(S.openings_of(self.log()[-1])[1][0].flags, P.SESSION_OPEN | P.FEED_HALTED)
 
     def test_seven_signers_and_the_watcher(self):
         # One minute for all seven, whatever the clock does between them.

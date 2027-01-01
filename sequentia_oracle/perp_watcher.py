@@ -12,7 +12,7 @@ them (`perp_signer.Journal`), so a restart repeats no record and no slash:
 
     bundles, certs      what consumers and the signers read
     conflicts, slashes  the evidence, and a transaction for each bonded coin
-    evidence            every signed message of the last `retain_days`
+    evidence            every signed message, or those of the last `retain_days`
 
 It sends nothing and reads no chain. Three hooks of `PerpWatcher` are where a
 node plugs in, all optional:
@@ -31,6 +31,7 @@ node plugs in, all optional:
 import hashlib
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -71,8 +72,9 @@ def say(msg):
 # ------------------------------------------------------------------ reading
 
 def _http_range(opener, url, start, limit, deadline, timeout):
-    """Up to `limit` bytes of `url` from byte `start`, whether or not the server
-    honours Range. Empty when the resource ends before `start`."""
+    """Up to `limit` bytes of `url` from byte `start`. Empty when the resource ends
+    before `start`. Past byte 0 the server must honour Range: reading a growing
+    log from its start each time would one day outlast the deadline."""
     request = urllib.request.Request(url, headers={"Range": f"bytes={start}-{start + limit - 1}"})
     try:
         response = opener.open(request, timeout=max(0.001, deadline - time.monotonic()))
@@ -81,11 +83,13 @@ def _http_range(opener, url, start, limit, deadline, timeout):
             return b""
         raise
     with response as r:
-        skip = start
-        if getattr(r, "status", 200) == 206:
+        status = getattr(r, "status", 200)
+        if status == 206:
             if W._content_range_start(r.headers.get("Content-Range")) != start:
                 raise ValueError(f"{url} answered another range than the one asked for")
-            skip = 0
+        elif start:
+            raise ValueError(f"{url} answered {status}, not 206, to a range from byte {start}: "
+                             f"its server must honour Range")
         out = bytearray()
         read = getattr(r, "read1", r.read)
         while len(out) < limit:
@@ -96,21 +100,19 @@ def _http_range(opener, url, start, limit, deadline, timeout):
             chunk = read(W.CHUNK_BYTES)
             if not chunk:
                 break
-            dropped = min(skip, len(chunk))
-            skip -= dropped
-            out += chunk[dropped:]
+            out += chunk
         return bytes(out[:limit])
 
 
-def _read_url(url, start, limit, timeout):
-    """`_http_range` under a wall-clock bound that a stalled peer cannot stretch."""
+def _within(timeout, source, work, stop=lambda: None):
+    """`work(deadline)` under a wall-clock bound that a stalled peer or disk
+    cannot stretch. `stop` is called when it runs out."""
     deadline = time.monotonic() + timeout
-    sockets, box = [], {}
-    opener = W._build_tracked_opener(sockets)
+    box = {}
 
     def run():
         try:
-            box["ok"] = _http_range(opener, url, start, limit, deadline, timeout)
+            box["ok"] = work(deadline)
         except BaseException as e:                   # noqa: BLE001 - raised below
             box["error"] = e
 
@@ -118,17 +120,39 @@ def _read_url(url, start, limit, timeout):
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        W._close_sockets(sockets)
-        raise TimeoutError(f"{url} exceeded {timeout:g}s")
+        stop()
+        raise TimeoutError(f"{source} exceeded {timeout:g}s")
     if "error" in box:
         raise box["error"]
     return box["ok"]
 
 
+def _read_url(url, start, limit, timeout):
+    sockets = []
+    opener = W._build_tracked_opener(sockets)
+    return _within(timeout, url, lambda deadline: _http_range(opener, url, start, limit, deadline, timeout),
+                   lambda: W._close_sockets(sockets))
+
+
 def _read_path(path, start, limit, timeout):
-    with open(path, "rb") as f:
-        f.seek(start)
-        return f.read(limit)
+    def work(deadline):
+        # O_NONBLOCK, so that opening a FIFO returns and the check refuses it.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"{path} is not a regular file")
+            out = bytearray()
+            while len(out) < limit:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{path} exceeded {timeout:g}s")
+                chunk = os.pread(fd, min(W.CHUNK_BYTES, limit - len(out)), start + len(out))
+                if not chunk:
+                    break
+                out += chunk
+            return bytes(out)
+        finally:
+            os.close(fd)
+    return _within(timeout, path, work)
 
 
 def read_new(source, cursor, *, max_bytes=MAX_BYTES, timeout=W.DEFAULT_TIMEOUT):
@@ -136,17 +160,16 @@ def read_new(source, cursor, *, max_bytes=MAX_BYTES, timeout=W.DEFAULT_TIMEOUT):
 
     A cursor is {"offset", "inside"}: the bytes consumed, and whether they end
     inside a line too long to hold, whose rest is skipped. The byte before the
-    offset is read again: if it no longer ends a line, or the log is shorter
-    than it was, the log was replaced and is read from its start."""
+    offset is read again: if the log is shorter than it was, or that byte ends a
+    line where it did not or no longer does, the log was replaced and is read
+    from its start."""
     read = _read_url if source.startswith(("http://", "https://")) else _read_path
     offset, inside = cursor.get("offset", 0), cursor.get("inside", False)
-    if offset and not inside:
+    if offset:
         data = read(source, offset - 1, max_bytes + 1, timeout)
-        if data[:1] != b"\n":
-            offset = 0
+        if not data or (data[:1] == b"\n") == inside:
+            offset, inside = 0, False
         data = data[1:]
-    if inside:
-        data = read(source, offset, max_bytes, timeout)
     if not offset:
         data = read(source, 0, max_bytes, timeout)
     end = data.rfind(b"\n") + 1
@@ -167,6 +190,7 @@ CMR = "a784e8cde1b0f480c5109eb7d7800127a3f0515110a7d6390146851b91c719a8"
 SOURCE_SHA256 = "df14fa5d58be6a836e47ce14d11e57bc05a8cd924566f10dfad6b4f2c4667dc8"
 SIMPLICITY_LEAF = 0xBE
 MAX_ROWS = 25
+ROW_BYTES = 50
 _ROOT_T = "(u32, u256, u64, u256, Signature)"
 _VOTE_T = "(u64, u16, [Option<(u256, u128, u16)>; 25], Signature)"
 _PLEDGE_T = ("(u256, (u256, u32), u64, (u256, u32), (u256, u256), List<u8, 64>, u256, (u32, u32), "
@@ -231,6 +255,8 @@ def _root_value(message, signature):
 def _vote_value(message, signature):
     cp = Checkpoint.decode(message)
     rows = [a.message() for a in cp.anchors]
+    if any(len(r) != ROW_BYTES for r in rows):
+        raise ValueError(f"a vote's anchor is u256, u128 and u16: {ROW_BYTES} bytes")
     values = [f"Some((0x{r[:32].hex()}, 0x{r[32:48].hex()}, 0x{r[48:].hex()}))" for r in rows]
     values += ["None"] * (MAX_ROWS - len(rows))
     return f"({cp.epoch}, {len(rows)}, [{', '.join(values)}], 0x{signature.hex()})"
@@ -253,8 +279,10 @@ def compose_slash(bond, coin, evidence, pay_to, fee_atoms=0):
 
     The coin is input 0, so output 0 must burn: floor(95%) to OP_RETURN. Output
     1 pays the presenter the rest, less `fee_atoms` of the bond's asset in a fee
-    output. With no fee the transaction needs one before it relays: the program
-    signs over nothing else, so a wallet may add inputs and outputs after these.
+    output, which helps only where nodes take that asset for fees. A coin too
+    small for the fee is slashed without one. With no fee the transaction needs
+    one before it relays: the program signs over nothing else, so a wallet may
+    add inputs and outputs after these.
     `witness` is unsatisfied until `satisfy` runs the program."""
     check_int("amount", coin["amount"], 1, 2**64 - 1)
     check_int("vout", coin["vout"], 0, 2**30 - 1)
@@ -268,10 +296,11 @@ def compose_slash(bond, coin, evidence, pay_to, fee_atoms=0):
     name, path = slash_path(evidence)
     amount, state = coin["amount"], coin.get("state", B.BONDED)
     burn = burn_least(amount)
+    if amount - burn - fee_atoms < 1:
+        fee_atoms = 0
     rest = amount - burn - fee_atoms
     if burn < 1 or rest < 1:
-        raise ValueError(f"a coin of {amount} atoms cannot burn 95%, pay a fee of {fee_atoms} and "
-                         f"leave the presenter anything")
+        raise ValueError(f"a coin of {amount} atoms cannot burn 95% and leave the presenter anything")
     tx = T.Tx(version=2)
     tx.vin = [T.TxIn(txid.hex(), coin["vout"])]
     tx.vout = [T.TxOut(bond.asset, burn, B.BURN_SCRIPT), T.TxOut(bond.asset, rest, pay_to)]
@@ -379,7 +408,8 @@ class PerpWatcher:
         self.interval = config_number("interval", cfg.get("interval", 10), 0.1)
         self.timeout = config_number("timeout", cfg.get("timeout", W.DEFAULT_TIMEOUT), 0.1)
         self.max_age = config_number("max_age", cfg.get("max_age", 900))
-        self.retain = config_number("retain_days", cfg.get("retain_days", 7)) * 86400
+        days = cfg.get("retain_days")                # None keeps all evidence; 0 is a window of 0
+        self.retain = None if days is None else config_number("retain_days", days) * 86400
         try:
             self.max_bytes = cfg.get("max_bytes", MAX_BYTES)
             check_int("max_bytes", self.max_bytes, 1024, 2**30)
@@ -461,7 +491,7 @@ class PerpWatcher:
 
     def _load(self):
         os.makedirs(self.output, exist_ok=True)
-        self.journal = Journal(self.state_path, {n: self._log_path(n) for n in LOGS})
+        self.journal = Journal(self.state_path, {n: self._log_path(n) for n in LOGS}, derived=True)
         self.data = self.journal.load()
         if self.data is None:
             self.data = {"bound": self._bound(), "epoch": self.epoch, "cursors": {}, "latest": {}, "votes": {},
@@ -493,7 +523,7 @@ class PerpWatcher:
         self._compact()
 
     def _cutoff(self):
-        return max(0, int(self.clock() - self.retain)) if self.retain else 0
+        return 0 if self.retain is None else max(0, int(self.clock() - self.retain))
 
     def _compact(self):
         """Once most of the evidence log is forgotten, start a new one. The state
@@ -744,7 +774,7 @@ class PerpWatcher:
             self.journal.commit(self.data, self._lines)
             self.journal.flush()
         self._send()
-        if self.retain and now - self._pruned_at > PRUNE_EVERY:
+        if self.retain is not None and now - self._pruned_at > PRUNE_EVERY:
             self.detector.forget_before(self._cutoff())
             self._compact()
         for name, e in self.errors.items():

@@ -16,11 +16,13 @@ is in a log (`Journal`), and a restart publishes those same bytes rather than
 signing again. See doc/runbook.md, "The format-3 signer".
 """
 
+import contextlib
 import copy
 import fcntl
 import json
 import os
 import signal
+import stat
 import sys
 import threading
 import time
@@ -134,6 +136,19 @@ def lock_file(path):
     return fd
 
 
+def lock_inode(path):
+    """Hold the existing file at `path` itself, which has no sidecar to delete."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), os.stat(path)):
+            raise OSError("replaced while it was being locked")
+    except OSError:
+        os.close(fd)
+        raise ConfigError(f"another process holds {path}; refusing to run twice") from None
+    return fd
+
+
 def stop_on_signals():
     """An event that SIGINT and SIGTERM set, so a loop ends between rounds."""
     stop = threading.Event()
@@ -152,15 +167,34 @@ def _sync_dir(path):
         os.close(fd)
 
 
-def write_durable(path, text):
+def write_durable(path, text, hold=False):
+    """Replace `path` with `text`, on disk before this returns. With `hold`, return
+    the new file's descriptor, locked since before the file had its name.
+
+    An OSError does not say whether the replacement happened: read `path` again."""
     tmp = f"{path}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _sync_dir(path)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)                           # the name only, never a link's target
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            if hold:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with os.fdopen(fd, "w", closefd=False) as f:
+                f.write(text)
+            os.fsync(fd)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        _sync_dir(path)
+    except BaseException:
+        os.close(fd)
+        raise
+    if hold:
+        return fd
+    os.close(fd)
 
 
 def _size(path):
@@ -175,11 +209,9 @@ def _append_at(path, offset, text):
     missing, and return the end. A torn append is completed, never truncated."""
     want = text.encode()
     size = _size(path)
-    if size == 0:
-        offset = 0              # a new log, or one the operator moved away whole
     if size < offset:
-        raise JournalError(f"{path} is shorter than its state file says. Restore the log; "
-                           f"never edit or truncate it")
+        raise JournalError(f"{path} is missing or shorter than its state file says ({size} of {offset} "
+                           f"bytes). Restore the log; never move, edit or truncate it")
     have = b""
     if size > offset:
         with open(path, "rb") as f:
@@ -207,40 +239,105 @@ class Journal:
 
     `commit` replaces the state file, which carries the new log lines and where
     each belongs. `flush` then appends them. The state file is the only commit
-    point: a crash before it leaves no trace, a crash after it is finished by
-    the next flush, byte for byte."""
+    point: a crash after it is finished by the next flush, byte for byte.
 
-    def __init__(self, path, logs):
+    A crash just before it can leave the new state at `path.tmp`, signatures and
+    all. `load` commits that file if it is exactly what a commit after the
+    current state writes, and refuses to start otherwise. `follows(old data or
+    None, new data, {log: text})` is the owner's part of that check and raises
+    ValueError. The journal also holds a lock on the state file itself.
+
+    A `derived` journal belongs to an owner that signs nothing and can read its
+    sources again. It has neither the check nor the lock, and the next commit
+    replaces what a crash left."""
+
+    def __init__(self, path, logs, *, derived=False, follows=None):
         self.path = path
         self.logs = dict(logs)
-        self._outbox = {name: {"offset": 0, "text": ""} for name in self.logs}
+        self.derived, self.follows = derived, follows
+        self._outbox = self._empty()
+        self._held = None
+
+    def _empty(self):
+        return {name: {"offset": 0, "text": ""} for name in self.logs}
+
+    def close(self):
+        if self._held is not None:
+            os.close(self._held)
+            self._held = None
 
     def load(self):
         """The committed data, or None on a first run. Call flush() next."""
-        if not os.path.exists(self.path):
+        self.close()
+        state = None
+        if os.path.exists(self.path):
+            if not self.derived:
+                self._held = lock_inode(self.path)
+            try:
+                state = self._read(self.path)
+            except (ValueError, KeyError, TypeError) as e:
+                raise JournalError(f"{self.path} is corrupt ({type(e).__name__}: {e}). Restore it; "
+                                   f"nothing is guessed from the logs") from None
+            _sync_dir(self.path)                 # a commit may have failed at just this
+        if not self.derived and os.path.lexists(f"{self.path}.tmp"):
+            state = self._adopt(f"{self.path}.tmp", state)
+        if state is None:
             for path in self.logs.values():
                 if _size(path):
                     raise JournalError(f"{path} holds records but there is no state at {self.path}. "
                                        f"Restore the state file: without it the next sequence and "
                                        f"the spent beacons are unknown")
+            self._outbox = self._empty()
             return None
-        try:
-            with open(self.path) as f:
-                saved = json.load(f)
-            outbox = {name: {"offset": saved["logs"][name]["offset"],
-                             "text": saved["logs"][name]["text"]} for name in self.logs}
-            for entry in outbox.values():
-                check_int("offset", entry["offset"], 0, 2**63 - 1)
-                if not isinstance(entry["text"], str):
-                    raise ValueError("log text must be a string")
-            data = saved["data"]
-            if not isinstance(data, dict):
-                raise ValueError("data must be an object")
-        except (ValueError, KeyError, TypeError) as e:
-            raise JournalError(f"{self.path} is corrupt ({type(e).__name__}: {e}). Restore it; "
-                               f"nothing is guessed from the logs") from None
-        self._outbox = outbox
+        data, self._outbox = state
         return data
+
+    def _read(self, path):
+        with open(path) as f:
+            saved = json.load(f)
+        outbox = {name: {"offset": saved["logs"][name]["offset"],
+                         "text": saved["logs"][name]["text"]} for name in self.logs}
+        for entry in outbox.values():
+            check_int("offset", entry["offset"], 0, 2**63 - 1)
+            if not isinstance(entry["text"], str):
+                raise ValueError("log text must be a string")
+        if not isinstance(saved["data"], dict):
+            raise ValueError("data must be an object")
+        return saved["data"], outbox
+
+    def _adopt(self, tmp, state):
+        """Finish the commit that a crash stopped one rename short, or refuse."""
+        try:
+            if not stat.S_ISREG(os.lstat(tmp).st_mode):
+                raise ValueError("it is not a regular file")
+            data, outbox = found = self._read(tmp)
+            if found != state:
+                old, before = state or (None, self._empty())
+                for name, entry in outbox.items():
+                    end = before[name]["offset"] + len(before[name]["text"].encode())
+                    if not entry["offset"] == end == _size(self.logs[name]):
+                        raise ValueError(f"it does not continue {self.logs[name]}")
+                if self.follows:
+                    self.follows(old, data, {name: entry["text"] for name, entry in outbox.items()})
+        except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as e:
+            raise JournalError(
+                f"{tmp} is left from an interrupted commit and cannot follow {self.path} "
+                f"({type(e).__name__}: {e}). It may hold signatures, so nothing is signed until an "
+                f"operator has looked at both. If {self.path} is the newest state and this file is "
+                f"only cut short, nothing in it was published: move it away and start again. "
+                f"Otherwise restore the newest state") from None
+        held = lock_inode(tmp)
+        try:
+            os.fsync(held)
+            os.replace(tmp, self.path)
+            _sync_dir(self.path)
+        except BaseException:
+            os.close(held)
+            raise
+        self.close()
+        self._held = held
+        say(f"finished the commit that a crash left in {tmp}")
+        return found
 
     def commit(self, data, lines):
         if any(entry["text"] for entry in self._outbox.values()):
@@ -248,8 +345,10 @@ class Journal:
         outbox = {name: {"offset": entry["offset"],
                          "text": "".join(line + "\n" for line in lines.get(name, ()))}
                   for name, entry in self._outbox.items()}
-        write_durable(self.path, json.dumps({"data": data, "logs": outbox}, sort_keys=True) + "\n")
-        self._outbox = outbox
+        text = json.dumps({"data": data, "logs": outbox}, sort_keys=True) + "\n"
+        held = write_durable(self.path, text, hold=not self.derived)
+        self.close()
+        self._held, self._outbox = held, outbox
 
     def flush(self):
         for name, entry in self._outbox.items():
@@ -280,7 +379,7 @@ def read_lines(path, offset, max_bytes):
     end = data.rfind(b"\n") + 1
     if not end and len(data) == max_bytes:
         raise ValueError(f"{path} has a line longer than {max_bytes} bytes")
-    return data[:end].splitlines(), offset + end
+    return data[:end].split(b"\n")[:-1], offset + end
 
 
 # --------------------------------------------------------------- the record
@@ -584,12 +683,32 @@ def _paths(cfg):
     return log, cfg.get("beacon_log") or os.path.join(base, "perp-beacon.log"), cfg.get("state") or log + ".state"
 
 
+def _marker(cfg):
+    """The file beside the key that says this key has a state somewhere."""
+    return os.path.abspath(cfg["keyfile"]) + ".initialized"
+
+
 def load_key(cfg, create=False):
     """The secret key. A new one is made only where nothing was ever signed."""
     keyfile = cfg["keyfile"]
+    if create:
+        # There is no key file to lock yet, so its directory is held instead:
+        # of two that start together one makes the key and the other reads it.
+        home = os.path.dirname(os.path.abspath(keyfile))
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        held = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            return _load_key(cfg, keyfile, True)
+        finally:
+            os.close(held)
+    return _load_key(cfg, keyfile, False)
+
+
+def _load_key(cfg, keyfile, create):
     if os.path.exists(keyfile):
         return S.read_key(keyfile)
-    if any(_size(p) for p in _paths(cfg)):
+    if os.path.lexists(_marker(cfg)) or any(_size(p) for p in _paths(cfg)):
         raise ConfigError(f"no oracle key at {keyfile}, but this signer has signed before. Restore "
                           f"the backup of its key: a new key signs for nothing that pins the old one")
     if not create:
@@ -621,10 +740,12 @@ class PerpSigner:
         refuse_unknown("beacon", self.beacon, BEACON_KEYS)
         self.events_path = self.beacon.get("events")
         log, beacon_log, state = _paths(cfg)
-        self.journal = Journal(state, {"rounds": log, "beacon": beacon_log})
-        self._lock_paths = (log + ".lock", os.path.abspath(cfg["keyfile"]) + ".lock")
+        self.journal = Journal(state, {"rounds": log, "beacon": beacon_log}, follows=self._follows)
+        self._keyfile, self._marker = os.path.abspath(cfg["keyfile"]), _marker(cfg)
+        self._log_lock = log + ".lock"
         self._locks = []
         self.core = None
+        self._stale = True                           # `core` may not be what the disk has
         self.errors = {}
         self._said = {}
 
@@ -635,27 +756,75 @@ class PerpSigner:
 
     def open(self):
         try:
-            for path in self._lock_paths:
-                self._locks.append(lock_file(path))
-            data = self.journal.load()
-            if data is None:
-                self.core = Core(self._new_pool())
-            else:
-                try:
-                    bound = data["bound"]
-                    self.core = Core.load(data["core"])
-                except (ValueError, KeyError, TypeError, ZeroDivisionError) as e:
-                    raise JournalError(f"{self.journal.path} is corrupt ({type(e).__name__}: {e}). "
-                                       f"Restore it") from None
-                if bound != self._bound():
-                    raise JournalError(f"{self.journal.path} belongs to another key, chain or SEQ asset")
-                self.journal.flush()
+            self._lock_key()
+            self._locks.append(lock_file(self._log_lock))
+            self._load()
         except BaseException:
             self.close()
             raise
         return self
 
+    def _lock_key(self):
+        """One process per key file, whatever its other paths are."""
+        self._locks.append(lock_inode(self._keyfile))
+        mode = stat.S_IMODE(os.fstat(self._locks[-1]).st_mode)
+        if S.read_key(self._keyfile) != self._secret:
+            raise ConfigError(f"{self._keyfile} changed while the signer was starting")
+        if mode not in (0o600, 0o400):
+            raise ConfigError(f"{self._keyfile} is mode {mode:04o}. chmod 600 it")
+
+    def _load(self):
+        """Take `core` from the disk and publish what no log has yet."""
+        data = self.journal.load()
+        if data is None:
+            if os.path.lexists(self._marker):
+                raise JournalError(
+                    f"no state at {self.journal.path} and no logs, but {self._marker} says this key has "
+                    f"signed. Restore the newest state and the logs: starting again at sequence 1 would "
+                    f"contradict what was published. Delete {self._marker} only for a key that has "
+                    f"never published anything")
+            core = Core(self._new_pool())
+        else:
+            try:
+                bound = data["bound"]
+                core = Core.load(data["core"])
+            except (ValueError, KeyError, TypeError, ZeroDivisionError) as e:
+                raise JournalError(f"{self.journal.path} is corrupt ({type(e).__name__}: {e}). "
+                                   f"Restore it") from None
+            if bound != self._bound():
+                raise JournalError(f"{self.journal.path} belongs to another key, chain or SEQ asset")
+            self._mark()
+            self.journal.flush()
+        self.core, self._stale = core, False
+
+    def _mark(self):
+        """Remember beside the key that it has a state, before a log shows it."""
+        if not os.path.lexists(self._marker):
+            write_durable(self._marker, self.key.hex() + "\n")
+
+    def _follows(self, old, new, lines):
+        """Raise ValueError unless one tick after `old` commits `new` with `lines`."""
+        if new["bound"] != self._bound():
+            raise ValueError("it belongs to another key, chain or SEQ asset")
+        if old is None and os.path.lexists(self._marker):
+            raise ValueError("this key has signed before and its state is missing")
+        core = Core.load(new["core"])
+        last = Core(None) if old is None else Core.load(old["core"])
+        rounds = [json.loads(line) for line in lines["rounds"].splitlines()]
+        if len(rounds) > 1 or core.seq_no != last.seq_no + len(rounds) or core.events < last.events:
+            raise ValueError("it is not one tick later")
+        if not rounds:
+            if core.step != last.step:
+                raise ValueError("it moves the minute without signing one")
+            return
+        root, (checkpoint, (key, vote)) = root_of(rounds[0]), vote_of(rounds[0])
+        if (core.step <= last.step or (root.seq_no, root.time) != (core.seq_no, core.step)
+                or checkpoint.step != core.step or key != self.key or not root.verify(self.key)
+                or not A.schnorr_verify(key, checkpoint.digest(), vote)):
+            raise ValueError("its signed round is not the one its state describes")
+
     def close(self):
+        self.journal.close()
         while self._locks:
             os.close(self._locks.pop())
 
@@ -694,40 +863,59 @@ class PerpSigner:
     # --------------------------------------------------------------- beacons
 
     def _apply_event(self, core, event, now):
+        """Apply one event, or write its coin off and return why. ValueError and
+        the like if it names no coin or nothing known, which leaves it unread."""
         outpoint = (event["txid"], event["vout"])
         coin = core.pool.coin(outpoint)
         kind = event["event"]
-        if kind == "recreated":
-            core.pool.recreated(outpoint, event["new_txid"], event["input_index"])
-        elif kind == "aborted":
-            core.pool.abort_rotation(outpoint)
-        elif kind == "spent":
-            core.pool.write_off(outpoint)
-        elif kind == "rotated":
-            program = _unhex(event["program"])
-            if program not in core.moves.get(coin.program, ()):
-                raise ValueError("this key never signed that rotation")
-            if coin.state != ROTATING or core.pool.is_retired(program):
-                # A published rotation moves any coin at its program, so a
-                # stranger can move one early or to a program already left.
-                core.pool.write_off(outpoint)
-                say(f"beacon coin {outpoint[0]}:{outpoint[1]} moved out of turn; written off")
-            else:
-                core.pool.rotated(outpoint, event["new_txid"], event["input_index"], program, now)
-        else:
+        if kind not in ("recreated", "aborted", "spent", "rotated"):
             raise ValueError(f"unknown event {kind!r}")
+        name = f"beacon coin {outpoint[0]}:{outpoint[1]}"
+        if coin.state == SPENT:
+            say(f"{name} is already spent or written off; its {kind} event changes nothing")
+            return None
+        try:
+            if kind == "recreated":
+                core.pool.recreated(outpoint, event["new_txid"], event["input_index"])
+            elif kind == "aborted":
+                core.pool.abort_rotation(outpoint)
+            elif kind == "spent":
+                core.pool.write_off(outpoint)
+            else:
+                program = _unhex(event["program"])
+                if program not in core.moves.get(coin.program, ()):
+                    raise ValueError("this key never signed that rotation")
+                if coin.state != ROTATING or core.pool.is_retired(program):
+                    # A published rotation moves any coin at its program, so a
+                    # stranger can move one early or to a program already left.
+                    core.pool.write_off(outpoint)
+                    say(f"{name} moved out of turn; written off")
+                else:
+                    core.pool.rotated(outpoint, event["new_txid"], event["input_index"], program, now)
+        except (ValueError, KeyError, TypeError) as e:
+            core.pool.write_off(outpoint)
+            return f"{name} written off: its {kind} event does not fit ({type(e).__name__}: {e})"
+        return None
 
     def _read_events(self, core, now):
+        """(whether `core` changed, why this pass may not sign or None).
+
+        `core.events` stops before the first event that could not be applied, so
+        the signer waits there until the file is put right."""
         if not self.events_path:
-            return False
-        lines, end = read_lines(self.events_path, core.events, EVENTS_MAX_BYTES)
-        for line in lines:
-            try:
-                self._apply_event(core, json.loads(line), now)
-            except (ValueError, KeyError, TypeError, AttributeError) as e:
-                say(f"beacon event ignored ({type(e).__name__}: {e})")
-        changed, core.events = end != core.events, end
-        return changed
+            return False, None
+        start, trouble = core.events, None
+        try:
+            lines, _ = read_lines(self.events_path, start, EVENTS_MAX_BYTES)
+            if _size(self.events_path) - start > EVENTS_MAX_BYTES:
+                trouble = f"{self.events_path} holds more than one pass reads; catching up"
+            for line in lines:
+                if line.strip():
+                    trouble = self._apply_event(core, json.loads(line), now) or trouble
+                core.events += len(line) + 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+            trouble = f"{self.events_path} stopped at byte {core.events} ({type(e).__name__}: {e})"
+        return core.events != start, trouble
 
     def _rotate(self, core, now):
         """Start one overdue batch: a fresh program, and the key's signature for
@@ -759,12 +947,12 @@ class PerpSigner:
                 raise ValueError("markets must be an object")
         except Exception as e:                       # noqa: BLE001 - any source may be plugged in
             raise RoundRefused(f"no snapshot: {type(e).__name__}: {e}") from None
+        if self.max_age and now - step > self.max_age:       # signed or not: the source has stopped
+            raise RoundRefused(f"the snapshot's minute {step} is over max_age {self.max_age:g}s old")
         if step <= last_step:
             return None
         if step > now + CLOCK_TOLERANCE:
             raise RoundRefused(f"the snapshot's minute {step} is ahead of this clock")
-        if self.max_age and now - step > self.max_age:
-            raise RoundRefused(f"the snapshot is {now - step}s old, over max_age {self.max_age:g}")
         return step, markets
 
     def _certificate(self, step, errors):
@@ -800,7 +988,7 @@ class PerpSigner:
                 core.markets.get(market.market_id), descriptor, observed.get(market.symbol), step,
                 cert=cert, quorum=quorum, flat_samples=self.source.flat_samples)
             if reason is not None:
-                errors[market.symbol] = f"signed as halted: {reason}"
+                errors[market.symbol] = f"unusable observation: {reason}"
                 unpriced += 1
         if unpriced == len(CATALOG):
             raise RoundRefused("the snapshot has no usable observation of any market")
@@ -818,31 +1006,41 @@ class PerpSigner:
 
     def tick(self):
         """One pass. Returns the number of rounds signed, 0 or 1; `errors` says
-        what was refused or signed as halted. An exception leaves the signer as
-        the state file has it."""
-        self.journal.flush()                         # finish what an I/O error interrupted
+        what was refused and which markets had no usable observation.
+
+        After an exception nobody knows whether the state file was replaced, so
+        the next pass starts from the disk and never from memory."""
+        if self._stale:
+            self._load()
+        self._stale = True
+        signed = self._tick()
+        self._stale = False
+        return signed
+
+    def _tick(self):
+        self.journal.flush()
         now = int(self.clock())
         errors = {}
         core = copy.deepcopy(self.core)
         lines = {"rounds": [], "beacon": []}
-        changed = False
-        try:
-            changed = self._read_events(core, now)
-        except (OSError, ValueError) as e:
-            errors["events"] = f"{type(e).__name__}: {e}"
-        lines["beacon"] = self._rotate(core, now)
-        trial = copy.deepcopy(core)                  # a refused round must not undo the above
-        try:
-            line = self._round(trial, now, errors)
-            if line is not None:
-                lines["rounds"].append(line)
-                core = trial
-        except (RoundRefused, PoolExhausted) as e:
-            errors["round"] = str(e)
+        changed, blocked = self._read_events(core, now)
+        if blocked:
+            errors["events"] = blocked               # a coin it names may be the one to sign
+        else:
+            lines["beacon"] = self._rotate(core, now)
+            trial = copy.deepcopy(core)              # a refused round must not undo the above
+            try:
+                line = self._round(trial, now, errors)
+                if line is not None:
+                    lines["rounds"].append(line)
+                    core = trial
+            except (RoundRefused, PoolExhausted) as e:
+                errors["round"] = str(e)
         if changed or lines["rounds"] or lines["beacon"]:
             core.pool.prune(core.moves)
             self.journal.commit({"bound": self._bound(), "core": core.dump()}, lines)
             self.core = core
+            self._mark()
             self.journal.flush()
         self._report(errors)
         return len(lines["rounds"])
@@ -850,7 +1048,7 @@ class PerpSigner:
     def _report(self, errors):
         """Say each change once."""
         for name, e in errors.items():
-            if name not in self._said:
+            if self._said.get(name) != e:
                 say(f"{name}: {e}")
         for name in self._said:
             if name not in errors:

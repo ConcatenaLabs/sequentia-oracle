@@ -7,6 +7,8 @@
     sequentia-oracle-perp-signer --config perp-signer.json --once         one pass, then exit
     sequentia-oracle-perp-signer --config perp-signer.json --print-pubkey
     sequentia-oracle-perp-signer --config perp-signer.json --create-key   make the key, print its public key
+    sequentia-oracle-perp-signer --config perp-signer.json --create-key --once
+                                                                          the same, then one pass
 
 doc/runbook.md, "The format-3 signer".
 """
@@ -25,11 +27,14 @@ from sequentia_oracle import perp_signer as P    # noqa: E402
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True, help="the signer's JSON config")
-    ap.add_argument("--once", action="store_true", help="one pass, then exit")
+    ap.add_argument("--once", action="store_true",
+                    help="one pass, then exit: 0 if all was well, 2 if anything was refused or a market had no "
+                         "usable observation, even when the round was signed with that market halted")
     ap.add_argument("--print-pubkey", action="store_true", help="print the x-only public key and exit")
     ap.add_argument("--create-key", action="store_true",
                     help="make the key if there is none and nothing was ever signed, print its public key "
-                         "and exit (with --once, go on to sign)")
+                         "and exit. With --once, go on to one pass, which a new key that `committee` does not "
+                         "list yet cannot make")
     args = ap.parse_args()
     cfg = P.load_config(args.config)
     if args.print_pubkey or args.create_key:
