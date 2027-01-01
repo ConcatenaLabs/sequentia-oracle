@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+# Copyright (c) 2027 The Sequentia developers
+# Distributed under the MIT software license.
+"""Assemble the perpetuals quorum from seven signers' logs, and build a slash for each equivocation.
+
+    sequentia-oracle-perp-watcher --config perp-watcher.json          watch every interval
+    sequentia-oracle-perp-watcher --config perp-watcher.json --once   one round, print what was new
+
+Holds no key and sends nothing: it writes each slash transaction to its slashes
+log for the operator, or a program that embeds `PerpWatcher`, to broadcast.
+doc/runbook.md, "The format-3 watcher".
+"""
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+
+from sequentia_oracle import perp_watcher as W                    # noqa: E402
+from sequentia_oracle.perp_signer import stop_on_signals          # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--config", required=True, help="the watcher's JSON config")
+    ap.add_argument("--once", action="store_true", help="one round, then exit")
+    args = ap.parse_args()
+    with W.PerpWatcher(W.load_config(args.config)) as watcher:
+        if args.once:
+            new = watcher.round()
+            print(json.dumps({"new": new, "errors": watcher.errors}, sort_keys=True))
+            return 2 if watcher.errors else 0
+        W.say(f"watching {len(watcher.sources)} logs; output in {watcher.output}")
+        watcher.run_forever(stop_on_signals())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

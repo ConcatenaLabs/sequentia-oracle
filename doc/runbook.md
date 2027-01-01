@@ -261,6 +261,150 @@ the bond's asset.
 Its `state` file holds the records seen, the conflicts and the coins slashed;
 losing it costs only a re-read of the logs.
 
+## The format-3 signer
+
+`bin/sequentia-oracle-perp-signer` signs the 25 perpetual markets
+([`format.md`](format.md#format-3)): once a minute, one root over all of them
+and one `QuorumStepCert` vote. It is a separate process from the signer above,
+with a key of its own, and shares no file with it.
+
+    sequentia-oracle-perp-signer --config perp-signer.json --create-key     # make the key, print its public key
+    sequentia-oracle-perp-signer --config perp-signer.json --print-pubkey
+    sequentia-oracle-perp-signer --config perp-signer.json --once           # one pass; exit 2 if anything was refused
+    sequentia-oracle-perp-signer --config perp-signer.json                  # until SIGINT or SIGTERM
+
+Make the key first: `committee` must list it. A key file that the group or
+others can read or write is refused.
+
+| Key | Default | What |
+|---|---|---|
+| `keyfile` | required | the secret key, 64 hex characters, mode 0600 |
+| `committee` | required | the seven x-only keys in committee order, this one among them |
+| `chain_id`, `epoch` | required | as checkpoints carry them: 64 hex characters, and an integer |
+| `seq_asset` | required | the issued SEQ asset id, as the node prints it |
+| `source` | required | `{"type": "http", "url": ...}`, `{"type": "file", "path": ...}` or `{"type": "static", "markets": {...}}` |
+| `beacon` | required | the beacon pool (below) |
+| `certs` | none | the watcher's `perp-certs.log`, a path or a URL. Without it funding never accrues and a futures roll never advances |
+| `log`, `beacon_log` | `perp-rounds.log`, `perp-beacon.log` beside the key | what to publish |
+| `state` | `log` with `.state` added | back it up with the key, and never restore an old copy |
+| `poll`, `max_age`, `timeout` | 5, 120, 10 | seconds: between passes, the oldest minute to sign (0 for any), and for one read |
+
+### The snapshot
+
+The `http` and `file` sources hold one object,
+`{"step": minute, "markets": {symbol: observation}}`, where `minute` is a UTC
+minute in Unix seconds. The signer signs that minute if it is later than the
+last one it signed. Every price is an integer in 10^-8 USD per whole unit.
+
+| Field | What |
+|---|---|
+| `open` | whether the session is open. Optional for crypto, which never closes |
+| `halted`, `delisted` | booleans, false when absent |
+| `price` | the closing observation, for every market but futures |
+| `futures`, `open_seconds`, `cycle` | for WTI, Brent and copper: the two legs, the roll's progress and the contract cycle |
+| `samples` | the eleven marks at 55 to 5 seconds before `minute`. Needed unless the market has just opened |
+| `premium_e8` | the premium from `perp_feed.premium_ema`, 0 when absent |
+| `split`, `dividend` | `[new, old]` and `[cum, cash]`, at the session open they take effect |
+
+A market whose observation is missing or unusable is signed as halted at its
+last leaf, and the reason is printed. A market that has never had a price stops
+the round, as does a snapshot with no usable market. A `static` source repeats
+its observations each minute and needs no samples. It is for tests.
+
+### The beacon pool
+
+The pool is at least 64 one-atom coins in six batches. Every 30 seconds a
+batch falls due, and each batch moves once in 180 seconds.
+
+| `beacon` key | Default | What |
+|---|---|---|
+| `coins` | required | a list, or the path of one: `{"txid", "vout", "nonce"}`. Each coin sits at `beacon_program(key, nonce)`. Read on the first run only |
+| `events` | none | a JSON-lines file of what confirmed on chain. Without it every coin falls due within `tau_rot` and signing stops |
+| `start`, `batches`, `tau_rot` | now, 6, 180 | the rotation grid |
+
+Batches are dealt round robin over the coins sorted by txid and vout. Fund coin
+`i` of that order at nonce `i mod 6`, so that each batch has its own program. A
+published rotation signature moves any coin at the program it names, so batches
+that share one can be moved early by anyone. Such a coin is written off.
+
+The signer has no node. It appends each rotation (`from`, `to`, `nonce`,
+`signature`, `coins`) to `beacon_log` for a publisher to send, and learns the
+result from `events`, one object a line:
+
+    {"event": "rotated",   "txid": ..., "vout": ..., "new_txid": ..., "input_index": ..., "program": ...}
+    {"event": "recreated", "txid": ..., "vout": ..., "new_txid": ..., "input_index": ...}
+    {"event": "aborted",   "txid": ..., "vout": ...}
+    {"event": "spent",     "txid": ..., "vout": ...}
+
+Each round names the program of the free coin that stays longest, and sets that
+coin aside (`beacon_coin` in the record). A coin that is spent, rotating, due or
+already set aside is never chosen. With none left, nothing is signed.
+
+### What a restart does
+
+The state file is replaced before a log is appended, and holds the new lines.
+After a crash the same bytes are published, or nothing was ever signed. The
+signer refuses to start when the state is missing, corrupt or older than a log,
+or when a log was cut or edited: signing on from there could put two roots on
+one sequence. A log may be moved away whole while the signer is stopped, and a
+new one begins.
+
+## The format-3 watcher
+
+`bin/sequentia-oracle-perp-watcher` reads the seven signers' `perp-rounds.log`,
+each from where it last stopped. It holds no key, needs no node and sends
+nothing.
+
+    sequentia-oracle-perp-watcher --config perp-watcher.json --once
+    sequentia-oracle-perp-watcher --config perp-watcher.json
+
+| File in `output` | What |
+|---|---|
+| `perp-bundles.log` | five attestations within 120 seconds and the 25 median leaves, once per minute. Openings stay in the signers' logs, found by `seq_no` |
+| `perp-certs.log` | each `QuorumStepCert`. Publish it: the signers' `certs` reads it |
+| `perp-conflicts.log` | two signed messages that conflict, and whether the bond covers them |
+| `perp-slashes.log` | a slash transaction for each bonded coin of a faulty signer |
+| `perp-evidence.log.N` | the signed messages of the last `retain_days`, about 35 MB a day |
+
+| Key | Default | What |
+|---|---|---|
+| `committee`, `chain_id`, `epoch`, `seq_asset` | required | as the signers have them |
+| `signers` | required | seven of `{"name", "logs": [...], "bonds": [...]}` in committee order. A log is a path or a URL |
+| `state`, `output` | required, beside `state` | the state file, and where the logs above go |
+| `pay_to` | required with a bond | the presenter's scriptPubKey in hex |
+| `fee_atoms` | 0 | a fee in the bond's asset, out of the presenter's share |
+| `interval`, `timeout`, `max_bytes` | 10, 20, 8388608 | seconds between rounds, and the bounds of one read of one log |
+| `max_age` | 900 | seconds after which an observation or a vote no longer counts for a quorum. 0 for never |
+| `retain_days` | 7 | how long evidence is kept. 0 for ever. A conflict published later than this is missed, so keep it above the bond's notice if memory allows |
+| `seqc`, `bond_source`, `genesis` | none | run the bond program on each slash (below) |
+
+A bond is `{"asset", "notice", "receipt_cmr", "coins"}`: its terms under
+`seqdex/oracle-bond-v2`, the notice in seconds, and its coins as
+`{"txid", "vout", "amount", "state"}`, where `state` is 1 once notice is given.
+
+### Sending a slash
+
+Each slash spends one coin at input 0. Output 0 burns `floor(95%)` to
+`OP_RETURN` and output 1 pays the rest to `pay_to`. With `fee_atoms` at 0 the
+transaction has no fee, and a wallet must add an input, its change and the fee
+after them. The bond program does not sign over the rest of the transaction.
+
+The record holds the program's witness values, the control block and the coin's
+output. To get a transaction that can be sent, set `seqc`, set `bond_source` to
+the output of `seqc expand seqdex_oracle_bond_2.simf`, and set `genesis`. Each
+slash is then run through the program, and `raw` is the transaction with its
+witness.
+
+Finding coins, checking beacons against the chain and broadcasting are left to
+a program that embeds the watcher, as three optional hooks:
+
+    PerpWatcher(cfg, find_coins=..., live_beacon=..., broadcast=...)
+
+`find_coins` may be `lambda bond: B.coins(node, bond, min_atoms=20)` with this
+repository's `bond` and `rpc` modules. Without `live_beacon` the watcher
+believes the program an attestation names, and a bundle says
+`"beacons_checked": false`. A consumer must then check the beacon coins itself.
+
 ## Retiring format 1
 
 When no open loan expects format 1, remove `1` from `formats` and restart. The
