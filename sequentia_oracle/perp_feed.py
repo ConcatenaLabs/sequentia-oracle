@@ -210,14 +210,23 @@ class MarketState:
                                      epoch=epoch, next_step=step, market_ids=market_ids)
             certified = (anchor.i_fund, anchor.roll_seconds, anchor.cycle)
         if flags != SESSION_OPEN:
+            if anchor is not None:
+                if cycle is not None and cycle != anchor.cycle:
+                    raise ValueError("invalid contract cycle transition")
+                kept_cycle = anchor.cycle
+            else:
+                if next_cycle != self.cycle:
+                    raise ValueError("invalid contract cycle transition without certificate")
+                kept_cycle = self.cycle
             if flags & SESSION_OPEN:
                 next_pending_open = (self.pending_open or session_opening) and not sigma.terminal
                 next_pending_dividend = (self.pending_dividend or (dividend is not None)) and not sigma.terminal
             else:
                 next_pending_open = False
-                next_pending_dividend = False
+                next_pending_dividend = self.pending_dividend and not sigma.terminal
             return replace(self, leaf=replace(self.leaf, flags=flags), sigma=sigma,
-                           certified=certified, pending_open=next_pending_open,
+                           certified=certified, cycle=kept_cycle,
+                           pending_open=next_pending_open,
                            pending_dividend=next_pending_dividend)
 
         fund, held_seconds, held_cycle = certified or (self.leaf.i_fund, self.roll_seconds, self.cycle)
@@ -229,8 +238,6 @@ class MarketState:
                 delta_roll = roll_delta(anchor, seconds, cycle=next_cycle)
             elif next_cycle == held_cycle:
                 seconds = held_seconds
-            elif next_cycle == held_cycle + 1 and held_seconds == ROLL_SECONDS:
-                seconds = 0
             else:
                 raise ValueError("invalid contract cycle transition without certificate")
             index = futures_index(*futures, seconds)

@@ -361,13 +361,34 @@ class Certificates(unittest.TestCase):
         self.assertEqual((with_cert.cycle, with_cert.roll_seconds), (1, 0))
         self.assertEqual(with_cert.leaf.i_fund, F.base_funding(72 * F.E8, 0))
 
-        without_cert = state.advance(
-            step, 1, futures=(72 * F.E8, 74 * F.E8), cycle=1,
+        # Without a certificate, contract cycle must not advance and held weight stays fixed.
+        self.assertRaises(ValueError, state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
+                          cycle=1, samples=samples(step, 72 * F.E8))
+        held_without_cert = state.advance(
+            step, 1, futures=(72 * F.E8, 74 * F.E8),
             samples=samples(step, 72 * F.E8),
         )
-        self.assertEqual(without_cert.leaf.mark, 72 * F.E8)
-        self.assertEqual((without_cert.cycle, without_cert.roll_seconds), (1, 0))
-        self.assertEqual(without_cert.leaf.i_fund, 0)
+        self.assertEqual((held_without_cert.cycle, held_without_cert.roll_seconds), (0, 432_000))
+        self.assertEqual(held_without_cert.leaf.i_fund, 0)
+        # Non-open step with a certified cycle handoff syncs MarketState.cycle.
+        cp_next = Q.Checkpoint(
+            self.chain_id, self.committee_hash, 7, STEP,
+            (Q.Anchor(22, 55, 72 * F.E8, 74 * F.E8, 0, 0, 1),),
+        )
+        cert_next = Q.QuorumStepCert(cp_next, tuple(cp_next.sign(s) for s in SECRETS[:5]))
+        self.assertRaises(ValueError, state.advance, step, 0, cycle=2,
+                          cert=cert_next, committee=KEYS, chain_id=self.chain_id,
+                          epoch=7, market_ids=(22,))
+        self.assertRaises(ValueError, state.advance, step, 0, cycle=1)
+        synced = state.advance(
+            step, 0,
+            cert=cert_next, committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(22,),
+        )
+        self.assertEqual(synced.cycle, 1)
+        self.assertEqual(synced.certified, (55, 0, 1))
+        resumed = synced.advance(step + 60, 1, futures=(72 * F.E8, 74 * F.E8),
+                                 samples=samples(step + 60, 72 * F.E8))
+        self.assertEqual((resumed.cycle, resumed.roll_seconds), (1, 0))
         # Invalid cycle transitions without certificate are rejected.
         self.assertRaises(ValueError, state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
                           cycle=2, samples=samples(step, 72 * F.E8))
@@ -487,6 +508,25 @@ class Feed(unittest.TestCase):
         self.assertEqual(resumed_div.premium_e8, 0)
         self.assertFalse(resumed_div.pending_open)
         self.assertFalse(resumed_div.pending_dividend)
+
+        # Closing or remaining halted (0 -> 3 -> 0 -> 1 and 0 -> 3 -> 2 -> 1)
+        # preserves pending_dividend so funding remains continuous on reopen.
+        cp_div = Q.Checkpoint(
+            self.chain_id if hasattr(self, "chain_id") else bytes(32),
+            Q.committee_digest(KEYS), 7, STEP + 60, (Q.Anchor(8, 999),),
+        )
+        cert_div = Q.QuorumStepCert(cp_div, tuple(cp_div.sign(s) for s in SECRETS[:5]))
+        for mid_flags in (0, 2):
+            mid = halted_div.advance(STEP + 60, mid_flags)
+            self.assertFalse(mid.pending_open)
+            self.assertTrue(mid.pending_dividend)
+            reopened = mid.advance(
+                STEP + 120, 1, price=91, premium_e8=5000,
+                cert=cert_div, committee=KEYS, chain_id=bytes(32), epoch=7, market_ids=(8,),
+            )
+            self.assertEqual(reopened.leaf.i_fund, 33)
+            self.assertEqual(reopened.leaf.mark, 100)
+            self.assertFalse(reopened.pending_dividend)
 
         # Terminal dividend accepted at halted ex-open (flags=3) clears pending flags.
         term_halted = closed.advance(STEP, 3, dividend=(100, 100))
