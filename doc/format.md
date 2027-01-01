@@ -492,32 +492,50 @@ The protocol defines the checkpoint fields and the tag
 `Sequentia/oracle/perp-qc`. The following little-endian encoding is a
 local convention pending agreement on the checkpoint wire format.
 
-    epoch:u64 || prior_minute:u32 || count:u16 || count * row
-    row = id:u16 || i_fund:i128 || F1:i64 || F2:i64 || premium_e8:i64 || open_seconds:u32
+    chain_id:32 || committee_hash:32 || epoch:u64 || prior_minute:u32 || count:u16 || count * row
+    row = id:u16 || i_fund:i128 || F1:i64 || F2:i64 || premium_e8:i64 || open_seconds:u32 || cycle:u32
 
-One checkpoint covers the ordered market set. Each of the 46-byte rows
-has a strictly increasing id. Non-rolling markets use zero for both legs
-and roll progress. A signature covers the tagged hash of the entire
-checkpoint. Each signer must persist its choice before publishing a vote
-and sign at most one proposal for that minute. The library collects votes
-as (x-only key, signature) pairs. Verification requires five to seven
-distinct members of a pinned seven-key committee and checks every vote,
-the expected epoch, the exact market list and the previous UTC minute.
+`chain_id` binds the certificate to one network, and `committee_hash` is
+SHA256 over the concatenated seven committee pubkeys in order, preventing
+cross-network or cross-committee replay. One checkpoint covers the ordered
+market set. Each of the 50-byte rows has a strictly increasing id.
+Non-rolling markets use zero for both legs, roll progress, and contract
+cycle. A signature covers the tagged hash of the entire checkpoint. Each
+signer must persist its choice before publishing a vote and sign at most
+one proposal for that minute. `QuorumStepCert.encode` and `decode` define
+a canonical wire encoding:
+
+    checkpoint_len:u32 || checkpoint || vote_count:u8 || vote_count * (key:32 || sig:64)
+
+`encode` sorts votes strictly ascending by x-only pubkey and rejects
+duplicates; `decode` requires exact length, five to seven votes, and
+strictly ascending pubkeys. Verification checks every vote against the
+pinned seven-key committee, `chain_id`, `committee_hash`, expected epoch,
+exact market list, and previous UTC minute.
 
 ### Pricing and freeze
 
 `perp_feed.MarketState.advance` takes the first eleven five-second marks
 and computes the twelfth from the closing observation. Supply the premium
 from `premium_ema`, the reference session flags and, for rolling futures,
-elapsed open seconds from the committed monthly schedule. The five-session
-roll clamps progress to 0 through 432,000. The certified offset subtracts
-two independently rounded marks at the same certified legs and premium.
-It enters funding in the same minute as the weight change. With no
-certificate the last certified funding and weight hold.
+elapsed open seconds and contract `cycle` from the committed monthly
+schedule. The five-session roll clamps progress to 0 through 432,000.
+Within a cycle, roll progress cannot decrease; advancing from `cycle` to
+`cycle + 1` requires the prior roll to be complete (`432,000` seconds)
+and the new cycle to start at `0` seconds, contributing zero roll delta.
+The certified offset subtracts two independently rounded marks at the
+same certified legs and premium and enters funding in the same minute as
+the weight change. With no certificate the last certified funding, weight
+and cycle hold (with `cycle + 1` allowed once the held roll reached
+`432,000` seconds). If a floor-halted certificate is held at unchanged
+`roll_seconds`, `roll_delta` returns zero; advancing progress from a
+floor-halted certificate is rejected.
 
 A close or halt preserves each of mark, TWAP, funding and weight. Keep
 including that leaf in fresh roots. A session open resets premium to zero
-and sets TWAP to mark. Apply splits and cash dividends at the ex-open.
+and sets TWAP to mark. Splits and cash dividends apply at the ex-open
+even when the open itself is halted (`flags = 3`); the pending open and
+dividend-funding hold persist until the first unhalted print (`flags = 1`).
 The factor remains a reduced fraction. A distribution at least as large
 as the cum price or a delisting makes the halt permanent.
 

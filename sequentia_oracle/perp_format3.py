@@ -185,7 +185,11 @@ def verify_market(attestation, key, leaf, proof, descriptor, catalog_proof, cata
 
 
 def median_leaf(leaves):
-    """Aggregate five already verified observations from distinct signers."""
+    """Aggregate five already verified observations from distinct signers.
+
+    Callers must also enforce the spec's 120-second pairwise timestamp bound
+    (|t_a - t_b| <= 120) before calling this helper.
+    """
     if len(leaves) != 5 or any(not leaf.matches(leaves[0]) for leaf in leaves):
         raise ValueError("expected five verified leaves of the same market")
     flags = sum(bit for bit in (SESSION_OPEN, FEED_HALTED)

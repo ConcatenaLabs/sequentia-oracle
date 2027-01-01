@@ -202,29 +202,69 @@ class Certificates(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         v = V["qc"]
+        cls.chain_id = bytes.fromhex(v["chain_id"])
+        cls.committee_hash = bytes.fromhex(v["committee_hash"])
         cls.cp = Q.Checkpoint.decode(bytes.fromhex(v["message"]))
         cls.votes = tuple(cls.cp.sign(s) for s in SECRETS)
         cls.cert = Q.QuorumStepCert(cls.cp, cls.votes[:5])
-        cls.context = dict(epoch=7, step=STEP, market_ids=(0, 22))
+        cls.context = dict(chain_id=cls.chain_id, epoch=7, step=STEP, market_ids=(0, 22))
 
     def test_exact_checkpoint(self):
         v = V["qc"]
         self.assertEqual(self.cp.message().hex(), v["message"])
-        self.assertEqual(len(self.cp.message()), 14 + 2 * 46)
+        self.assertEqual(len(self.cp.message()), 78 + 2 * 50)
+        self.assertEqual(self.cp.chain_id, self.chain_id)
+        self.assertEqual(self.cp.committee_hash, Q.committee_digest(KEYS))
         self.assertEqual(self.cp.digest().hex(), v["digest"])
         self.assertEqual([k.hex() for k in KEYS], v["committee"])
         self.assertEqual([s.hex() for k, s in self.cert.votes], v["signatures"])
+        self.assertEqual(self.cert.encode().hex(), v["cert_hex"])
         self.assertEqual(self.cp.anchors[1], Q.Anchor(22, -123456789, 7199634005,
-                                                     7200000525, 1400000, 431940))
+                                                     7200000525, 1400000, 431940, 0))
         self.assertTrue(self.cert.verify(KEYS, **self.context))
         for anchors in ((), self.cp.anchors[::-1], self.cp.anchors[:1] * 2):
-            self.assertRaises(ValueError, Q.Checkpoint, 7, STEP, anchors)
-        self.assertRaises(ValueError, Q.Checkpoint, 7, STEP + 1, self.cp.anchors)
-        self.assertRaises(ValueError, Q.Checkpoint, 2**64, STEP, self.cp.anchors)
+            self.assertRaises(ValueError, Q.Checkpoint, self.chain_id, self.committee_hash,
+                              7, STEP, anchors)
+        self.assertRaises(ValueError, Q.Checkpoint, self.chain_id, self.committee_hash,
+                          7, STEP + 1, self.cp.anchors)
+        self.assertRaises(ValueError, Q.Checkpoint, self.chain_id, self.committee_hash,
+                          2**64, STEP, self.cp.anchors)
+        self.assertRaises(ValueError, Q.Checkpoint, bytes(31), self.committee_hash,
+                          7, STEP, self.cp.anchors)
+        self.assertRaises(ValueError, Q.Checkpoint, self.chain_id, bytes(31),
+                          7, STEP, self.cp.anchors)
         self.assertRaises(ValueError, Q.Anchor, 25, 0)
         self.assertRaises(ValueError, Q.Anchor, 22, P.MAX_FUND + 1)
         self.assertRaises(ValueError, Q.Anchor, 22, 0, roll_seconds=432001)
         self.assertRaises(ValueError, Q.Anchor, 20, 0, roll_seconds=1)
+        self.assertRaises(ValueError, Q.Anchor, 20, 0, cycle=1)
+        self.assertRaises(ValueError, Q.Anchor, 22, 0, cycle=2**32)
+
+    def test_certificate_encoding_and_replay_context(self):
+        encoded = self.cert.encode()
+        decoded = Q.QuorumStepCert.decode(encoded)
+        self.assertTrue(decoded.verify(KEYS, **self.context))
+        self.assertEqual(decoded.encode(), encoded)
+        reordered = replace(self.cert, votes=self.votes[:5][::-1])
+        self.assertEqual(reordered.encode(), encoded)
+        self.assertRaises(ValueError, replace(self.cert, votes=self.votes[:4]).encode)
+        self.assertRaises(ValueError, replace(self.cert, votes=self.votes[:4] + (self.votes[0],)).encode)
+        # Mutate encoded vote order so keys are not strictly ascending.
+        cp_len = struct.unpack_from("<I", encoded, 0)[0]
+        header = encoded[:4 + cp_len + 1]
+        body = encoded[4 + cp_len + 1:]
+        swapped = header + body[96:192] + body[0:96] + body[192:]
+        self.assertRaises(ValueError, Q.QuorumStepCert.decode, swapped)
+        self.assertRaises(ValueError, Q.QuorumStepCert.decode, encoded[:-1])
+        self.assertRaises(ValueError, Q.QuorumStepCert.decode, encoded + b"\x00")
+        # Cross-network and cross-committee replay rejections.
+        self.assertFalse(self.cert.verify(KEYS, **(self.context | dict(chain_id=flipped(self.chain_id, 0)))))
+        other_committee = KEYS[:6] + (self.votes[7][0],)
+        self.assertFalse(self.cert.verify(other_committee, **self.context))
+        wrong_hash_cp = replace(self.cp, committee_hash=flipped(self.committee_hash, 0))
+        wrong_hash_votes = tuple(wrong_hash_cp.sign(s) for s in SECRETS[:5])
+        wrong_hash_cert = Q.QuorumStepCert(wrong_hash_cp, wrong_hash_votes)
+        self.assertFalse(wrong_hash_cert.verify(KEYS, **self.context))
 
     def test_all_quorums_and_intersections(self):
         self.assertEqual(len(QUORUMS), 21)
@@ -250,19 +290,21 @@ class Certificates(unittest.TestCase):
                 self.assertFalse(bad.verify(KEYS, **self.context))
 
     def test_exact_binding(self):
-        for change in (dict(epoch=8), dict(step=STEP - 60), dict(market_ids=[0]),
-                       dict(market_ids=[22, 0]), dict(market_ids=[0, 23])):
+        for change in (dict(chain_id=b"\x01" * 32), dict(epoch=8), dict(step=STEP - 60),
+                       dict(market_ids=[0]), dict(market_ids=[22, 0]), dict(market_ids=[0, 23])):
             self.assertFalse(self.cert.verify(KEYS, **(self.context | change)))
         first, last = self.cp.anchors
-        for field in ("market_id", "i_fund", "f1", "f2", "premium_e8", "roll_seconds"):
+        for field in ("market_id", "i_fund", "f1", "f2", "premium_e8", "roll_seconds", "cycle"):
             changed = replace(last, **{field: getattr(last, field) + 1})
             cp = replace(self.cp, anchors=(first, changed))
             bad = replace(self.cert, checkpoint=cp)
-            self.assertFalse(bad.verify(KEYS, epoch=7, step=STEP, market_ids=(0, changed.market_id)))
+            self.assertFalse(bad.verify(KEYS, chain_id=self.chain_id, epoch=7, step=STEP,
+                                        market_ids=(0, changed.market_id)))
         for epoch, step in ((8, STEP), (7, STEP + 60)):
             bad = replace(self.cert, checkpoint=replace(self.cp, epoch=epoch, step=step))
-            self.assertFalse(bad.verify(KEYS, epoch=epoch, step=step, market_ids=(0, 22)))
-        context = dict(committee=KEYS, epoch=7, market_ids=(0, 22))
+            self.assertFalse(bad.verify(KEYS, chain_id=self.chain_id, epoch=epoch, step=step,
+                                        market_ids=(0, 22)))
+        context = dict(committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(0, 22))
         self.assertRaises(ValueError, self.cert.anchor_for, 22, next_step=STEP, **context)
         self.assertRaises(ValueError, self.cert.anchor_for, 1, next_step=STEP + 60, **context)
         self.assertEqual(self.cert.anchor_for(22, next_step=STEP + 60, **context), last)
@@ -271,12 +313,13 @@ class Certificates(unittest.TestCase):
         state = F.MarketState(DESCRIPTORS[22].leaf(100, 99, 123, 1))
         step = STEP + 60
         args = dict(futures=(7199634005, 7200000525), premium_e8=1400000, open_seconds=432060)
-        context = dict(committee=KEYS, epoch=7, market_ids=(0, 22), cert=self.cert)
+        context = dict(committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(0, 22),
+                       cert=self.cert)
         self.assertRaises(ValueError, state.advance, STEP, 1, samples=samples(), **args, **context)
         frozen = state.advance(step, 0, **context)
         self.assertEqual(frozen.leaf, replace(state.leaf, flags=0))
         self.assertEqual(frozen.roll_seconds, state.roll_seconds)
-        self.assertEqual(frozen.certified, (-123456789, 431940))
+        self.assertEqual(frozen.certified, (-123456789, 431940, 0))
         self.assertRaises(ValueError, state.advance, step, 1, futures=args["futures"], **context)
         active = state.advance(step, 1, samples=samples(step), **args, **context)
         self.assertEqual(active.leaf.mark, 7300800532)
@@ -287,10 +330,50 @@ class Certificates(unittest.TestCase):
         self.assertEqual(missed.leaf.mark, 7300800481)
         held = missed.advance(step + 120, 1, samples=samples(step + 120), **args)
         self.assertEqual(held, missed)
-        self.assertRaises(ValueError, replace, held, certified=(0, 432001))
+        self.assertRaises(ValueError, replace, held, certified=(0, 432001, 0))
+        self.assertRaises(ValueError, replace, held, cycle=2**32)
         local = F.MarketState(DESCRIPTORS[0].leaf(100, 99, 987, 1))
         spot = local.advance(step, 1, price=10**8, samples=samples(step), **context)
         self.assertEqual(spot.leaf.i_fund, -123456789 + F.round_half_away(1250 * P.Q32, 60))
+
+    def test_cycle_handoff_and_backwards_roll(self):
+        # Completed roll at 70/72 (w=432000, cycle=0) hands off to 72/74 (w=0, cycle=1).
+        anchor_done = Q.Anchor(22, 0, 70 * F.E8, 72 * F.E8, 0, 432_000, 0)
+        cp = Q.Checkpoint(self.chain_id, self.committee_hash, 7, STEP, (anchor_done,))
+        cert = Q.QuorumStepCert(cp, tuple(cp.sign(s) for s in SECRETS[:5]))
+        self.assertEqual(F.roll_delta(anchor_done, 0, cycle=1), 0)
+        self.assertRaises(ValueError, F.roll_delta, anchor_done, 1, cycle=1)
+        self.assertRaises(ValueError, F.roll_delta, anchor_done, 0, cycle=2)
+        self.assertRaises(ValueError, F.roll_delta, anchor_done, 431_999, cycle=0)
+        # Incomplete prior roll cannot hand off to cycle + 1.
+        anchor_mid = Q.Anchor(22, 0, 70 * F.E8, 72 * F.E8, 0, 431_940, 0)
+        self.assertRaises(ValueError, F.roll_delta, anchor_mid, 0, cycle=1)
+
+        state = F.MarketState(DESCRIPTORS[22].leaf(72 * F.E8, 72 * F.E8, 0, 1),
+                              roll_seconds=432_000, certified=(0, 432_000, 0), cycle=0)
+        step = STEP + 60
+        with_cert = state.advance(
+            step, 1, futures=(72 * F.E8, 74 * F.E8), open_seconds=0, cycle=1,
+            samples=samples(step, 72 * F.E8),
+            cert=cert, committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(22,),
+        )
+        self.assertEqual(with_cert.leaf.mark, 72 * F.E8)
+        self.assertEqual((with_cert.cycle, with_cert.roll_seconds), (1, 0))
+        self.assertEqual(with_cert.leaf.i_fund, F.base_funding(72 * F.E8, 0))
+
+        without_cert = state.advance(
+            step, 1, futures=(72 * F.E8, 74 * F.E8), cycle=1,
+            samples=samples(step, 72 * F.E8),
+        )
+        self.assertEqual(without_cert.leaf.mark, 72 * F.E8)
+        self.assertEqual((without_cert.cycle, without_cert.roll_seconds), (1, 0))
+        self.assertEqual(without_cert.leaf.i_fund, 0)
+        # Invalid cycle transitions without certificate are rejected.
+        self.assertRaises(ValueError, state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
+                          cycle=2, samples=samples(step, 72 * F.E8))
+        mid_state = replace(state, roll_seconds=431_940, certified=(0, 431_940, 0))
+        self.assertRaises(ValueError, mid_state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
+                          cycle=1, samples=samples(step, 72 * F.E8))
 
     def test_roll_vectors_across_all_subsets(self):
         expected = [(7270990000, 7272000000), (6996500000, 6996509995),
@@ -370,6 +453,7 @@ class Feed(unittest.TestCase):
                          DESCRIPTORS[24].leaf(floor, floor, 0, 3))
         self.assertEqual(F.futures_index(10**8, 10**9, -1), 10**8)
         self.assertEqual(F.futures_index(10**8, 10**9, 432001), 10**9)
+        self.assertEqual(F.roll_delta(Q.Anchor(22, 0, 0, 10**8), 0), 0)
         self.assertRaises(ValueError, F.roll_delta, Q.Anchor(22, 0, 0, 10**8), 60)
         for i in (0, 18, 19, 20, 21):
             spot = F.MarketState(DESCRIPTORS[i].leaf(100, 99, -42, 1))
@@ -383,6 +467,34 @@ class Feed(unittest.TestCase):
             ex = closed.advance(STEP, 1, price=price, **action)
             self.assertEqual(ex.leaf, DESCRIPTORS[8].leaf(100, 100, 33, 1))
             self.assertRaises(ValueError, ex.advance, STEP + 60, 1, price=price, **action)
+        # Halted ex-open (0 -> 3 -> 1) preserves sigma and pending open/dividend flags.
+        halted_split = closed.advance(STEP, 3, split=(10, 1))
+        self.assertEqual(halted_split.leaf, replace(closed.leaf, flags=3))
+        self.assertTrue(halted_split.pending_open)
+        self.assertFalse(halted_split.pending_dividend)
+        self.assertRaises(ValueError, halted_split.advance, STEP + 60, 3, split=(10, 1))
+        self.assertRaises(ValueError, halted_split.advance, STEP + 60, 1, price=10, split=(10, 1))
+        resumed_split = halted_split.advance(STEP + 60, 1, price=10, premium_e8=5000)
+        self.assertEqual(resumed_split.leaf, DESCRIPTORS[8].leaf(100, 100, 33, 1))
+        self.assertEqual(resumed_split.premium_e8, 0)
+        self.assertFalse(resumed_split.pending_open)
+
+        halted_div = closed.advance(STEP, 3, dividend=(100, 9))
+        self.assertTrue(halted_div.pending_open)
+        self.assertTrue(halted_div.pending_dividend)
+        resumed_div = halted_div.advance(STEP + 60, 1, price=91, premium_e8=5000)
+        self.assertEqual(resumed_div.leaf, DESCRIPTORS[8].leaf(100, 100, 33, 1))
+        self.assertEqual(resumed_div.premium_e8, 0)
+        self.assertFalse(resumed_div.pending_open)
+        self.assertFalse(resumed_div.pending_dividend)
+
+        # Terminal dividend accepted at halted ex-open (flags=3) clears pending flags.
+        term_halted = closed.advance(STEP, 3, dividend=(100, 100))
+        self.assertEqual(term_halted.leaf, replace(closed.leaf, flags=3))
+        self.assertTrue(term_halted.sigma.terminal)
+        self.assertFalse(term_halted.pending_open)
+        self.assertFalse(term_halted.pending_dividend)
+
         for action in (dict(dividend=(100, 100)), dict(dividend=(100, 101)), dict(delisted=True)):
             state = closed.advance(STEP, 1, **action)
             self.assertEqual(state.leaf, replace(closed.leaf, flags=3))

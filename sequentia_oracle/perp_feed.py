@@ -94,15 +94,28 @@ def futures_index(f1, f2, seconds):
     return round_half_away((ROLL_SECONDS - s) * f1 + s * f2, ROLL_SECONDS)
 
 
-def roll_delta(anchor, seconds):
+def roll_delta(anchor, seconds, *, cycle=None):
     """Difference of two independently rounded marks at identical certified prices."""
     if not CATALOG[anchor.market_id].roll_seconds:
         return 0
-    before = futures_index(anchor.f1, anchor.f2, anchor.roll_seconds)
-    after = futures_index(anchor.f1, anchor.f2, seconds)
-    if before == PRICE_FLOOR:
-        raise ValueError("cannot advance from halted futures prices")
-    return mark_price(after, anchor.premium_e8) - mark_price(before, anchor.premium_e8)
+    check_int("roll_seconds", seconds, 0, ROLL_SECONDS)
+    next_cycle = anchor.cycle if cycle is None else cycle
+    check_int("cycle", next_cycle, 0, 2**32 - 1)
+    if next_cycle == anchor.cycle:
+        if seconds < anchor.roll_seconds:
+            raise ValueError("roll progress cannot decrease within a contract cycle")
+        before = futures_index(anchor.f1, anchor.f2, anchor.roll_seconds)
+        after = futures_index(anchor.f1, anchor.f2, seconds)
+        if before == PRICE_FLOOR:
+            if seconds == anchor.roll_seconds:
+                return 0
+            raise ValueError("cannot advance from halted futures prices")
+        return mark_price(after, anchor.premium_e8) - mark_price(before, anchor.premium_e8)
+    if next_cycle == anchor.cycle + 1:
+        if anchor.roll_seconds != ROLL_SECONDS or seconds != 0:
+            raise ValueError("contract cycle handoff requires completed prior roll and zero open_seconds")
+        return 0
+    raise ValueError("invalid contract cycle transition")
 
 
 def base_funding(index, premium_e8):
@@ -119,7 +132,10 @@ class MarketState:
     roll_seconds: int = 0
     premium_e8: int = 0
     sigma: Sigma = Sigma()
-    certified: tuple[int, int] | None = None  # (i_fund, roll_seconds) before local increment
+    certified: tuple[int, int, int] | None = None  # (i_fund, roll_seconds, cycle) before local increment
+    cycle: int = 0
+    pending_open: bool = False
+    pending_dividend: bool = False
 
     def __post_init__(self):
         check_int("market_id", self.leaf.market_id, 0, len(CATALOG) - 1)
@@ -127,10 +143,20 @@ class MarketState:
         if not self.leaf.matches(market.descriptor(self.leaf.base)):
             raise ValueError("market identity disagrees with catalog")
         check_int("roll_seconds", self.roll_seconds, 0, market.roll_seconds)
+        check_int("cycle", self.cycle, 0, 2**32 - 1)
+        if not market.roll_seconds and self.cycle:
+            raise ValueError("only rolling markets have contract cycles")
+        if type(self.pending_open) is not bool or type(self.pending_dividend) is not bool:
+            raise ValueError("pending flags must be booleans")
         if self.certified is not None:
-            fund, seconds = self.certified
+            if not isinstance(self.certified, tuple) or len(self.certified) != 3:
+                raise ValueError("certified anchor must be (i_fund, roll_seconds, cycle)")
+            fund, seconds, cert_cycle = self.certified
             check_int("certified funding", fund, -MAX_FUND, MAX_FUND)
             check_int("certified roll_seconds", seconds, 0, market.roll_seconds)
+            check_int("certified cycle", cert_cycle, 0, 2**32 - 1)
+            if not market.roll_seconds and cert_cycle:
+                raise ValueError("only rolling markets have certified contract cycles")
         if market.category != "Equity" and self.sigma.factor != 1:
             raise ValueError("only equities have corporate adjustments")
 
@@ -144,22 +170,27 @@ class MarketState:
 
     def advance(self, step, flags, *, price=None, futures=None, open_seconds=None,
                 premium_e8=0, samples=(), split=None, dividend=None, delisted=False,
-                cert=None, committee=(), epoch=None, market_ids=()):
+                cert=None, committee=(), chain_id=None, epoch=None, market_ids=(),
+                cycle=None):
         """Supply the first eleven marks and the final spot or futures observation.
 
         open_seconds is cumulative open-session progress in the committed cycle.
-        A missing certificate holds the last certified funding and weight.
+        A missing certificate holds the last certified funding, weight and cycle.
         """
         check_step(step)
         check_int("flags", flags, 0, SESSION_OPEN | FEED_HALTED)
         mid = self.leaf.market_id
         market = CATALOG[mid]
+        next_cycle = self.cycle if cycle is None else cycle
+        check_int("cycle", next_cycle, 0, 2**32 - 1)
+        if not market.roll_seconds and next_cycle:
+            raise ValueError("only rolling markets have contract cycles")
         sigma = self.sigma
-        opening = not (self.leaf.flags & SESSION_OPEN) and bool(flags & SESSION_OPEN)
+        session_opening = not (self.leaf.flags & SESSION_OPEN) and bool(flags & SESSION_OPEN)
         if delisted:
             sigma = replace(sigma, terminal=True)
         if split is not None or dividend is not None:
-            if market.category != "Equity" or not opening or flags & FEED_HALTED:
+            if market.category != "Equity" or not session_opening:
                 raise ValueError("corporate actions require an equity session open")
             if split is not None:
                 sigma = sigma.split(*split)
@@ -175,30 +206,49 @@ class MarketState:
         anchor = None
         certified = self.certified
         if cert is not None:
-            anchor = cert.anchor_for(mid, committee=committee, epoch=epoch, next_step=step,
-                                     market_ids=market_ids)
-            certified = (anchor.i_fund, anchor.roll_seconds)
+            anchor = cert.anchor_for(mid, committee=committee, chain_id=chain_id,
+                                     epoch=epoch, next_step=step, market_ids=market_ids)
+            certified = (anchor.i_fund, anchor.roll_seconds, anchor.cycle)
         if flags != SESSION_OPEN:
+            if flags & SESSION_OPEN:
+                next_pending_open = (self.pending_open or session_opening) and not sigma.terminal
+                next_pending_dividend = (self.pending_dividend or (dividend is not None)) and not sigma.terminal
+            else:
+                next_pending_open = False
+                next_pending_dividend = False
             return replace(self, leaf=replace(self.leaf, flags=flags), sigma=sigma,
-                           certified=certified)
+                           certified=certified, pending_open=next_pending_open,
+                           pending_dividend=next_pending_dividend)
 
-        fund, seconds = certified or (self.leaf.i_fund, self.roll_seconds)
+        fund, held_seconds, held_cycle = certified or (self.leaf.i_fund, self.roll_seconds, self.cycle)
+        seconds = held_seconds
+        delta_roll = 0
         if market.roll_seconds:
             if anchor is not None:
                 seconds = _clamp(open_seconds, 0, ROLL_SECONDS)
+                delta_roll = roll_delta(anchor, seconds, cycle=next_cycle)
+            elif next_cycle == held_cycle:
+                seconds = held_seconds
+            elif next_cycle == held_cycle + 1 and held_seconds == ROLL_SECONDS:
+                seconds = 0
+            else:
+                raise ValueError("invalid contract cycle transition without certificate")
             index = futures_index(*futures, seconds)
         else:
             check_int("price", price, 1, MAX_PRICE)
             index = sigma.index(price)
-        premium = 0 if opening else premium_e8
+        effective_opening = session_opening or self.pending_open
+        dividend_open = (dividend is not None) or self.pending_dividend
+        premium = 0 if effective_opening else premium_e8
         mark = mark_price(index, premium)
-        if opening:
+        if effective_opening:
             twap = mark
         else:
             twap = twap60((*samples, (step, mark)), step)
-        if dividend is not None:
+        if dividend_open:
             fund = self.leaf.i_fund
         elif anchor is not None:
-            fund += base_funding(index, premium) + roll_delta(anchor, seconds) * Q32
+            fund += base_funding(index, premium) + delta_roll * Q32
         leaf = replace(self.leaf, mark=mark, twap60=twap, i_fund=fund, flags=flags)
-        return MarketState(leaf, seconds, premium, sigma, certified)
+        return MarketState(leaf, seconds, premium, sigma, certified,
+                           cycle=next_cycle, pending_open=False, pending_dividend=False)
