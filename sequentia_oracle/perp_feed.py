@@ -238,6 +238,9 @@ class MarketState:
                 delta_roll = roll_delta(anchor, seconds, cycle=next_cycle)
             elif next_cycle == held_cycle:
                 seconds = held_seconds
+            elif (next_cycle == self.cycle == held_cycle + 1
+                  and held_seconds == ROLL_SECONDS):
+                seconds = 0
             else:
                 raise ValueError("invalid contract cycle transition without certificate")
             index = futures_index(*futures, seconds)

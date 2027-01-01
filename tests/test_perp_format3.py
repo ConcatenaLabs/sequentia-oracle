@@ -360,6 +360,21 @@ class Certificates(unittest.TestCase):
         self.assertEqual(with_cert.leaf.mark, 72 * F.E8)
         self.assertEqual((with_cert.cycle, with_cert.roll_seconds), (1, 0))
         self.assertEqual(with_cert.leaf.i_fund, F.base_funding(72 * F.E8, 0))
+        # After an already-certified handoff, a missing cert holds (cycle=1, roll_seconds=0).
+        held_after_handoff = with_cert.advance(
+            step + 60, 1, futures=(72 * F.E8, 74 * F.E8),
+            samples=samples(step + 60, 72 * F.E8),
+        )
+        self.assertEqual((held_after_handoff.cycle, held_after_handoff.roll_seconds), (1, 0))
+        self.assertEqual(held_after_handoff.leaf.i_fund, 0)
+        self.assertEqual(held_after_handoff.leaf.mark, 72 * F.E8)
+        halted_after_handoff = with_cert.advance(step + 60, 0)
+        reopened_after_handoff = halted_after_handoff.advance(
+            step + 120, 1, futures=(72 * F.E8, 74 * F.E8),
+            samples=samples(step + 120, 72 * F.E8),
+        )
+        self.assertEqual((reopened_after_handoff.cycle, reopened_after_handoff.roll_seconds), (1, 0))
+        self.assertEqual(reopened_after_handoff.leaf.i_fund, 0)
 
         # Without a certificate, contract cycle must not advance and held weight stays fixed.
         self.assertRaises(ValueError, state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
