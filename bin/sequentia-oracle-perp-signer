@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+# Copyright (c) 2027 The Sequentia developers
+# Distributed under the MIT software license.
+"""Sign all perpetual markets and a quorum vote once a minute. Serves nothing.
+
+    sequentia-oracle-perp-signer --config perp-signer.json                sign every minute
+    sequentia-oracle-perp-signer --config perp-signer.json --once         one pass, then exit
+    sequentia-oracle-perp-signer --config perp-signer.json --print-pubkey
+    sequentia-oracle-perp-signer --config perp-signer.json --create-key   make the key, print its public key
+    sequentia-oracle-perp-signer --config perp-signer.json --create-key --once
+                                                                          the same, then one pass
+
+doc/runbook.md, "The format-3 signer".
+"""
+
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+
+from sequentia_oracle import attestation as A    # noqa: E402
+from sequentia_oracle import perp_signer as P    # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--config", required=True, help="the signer's JSON config")
+    ap.add_argument("--once", action="store_true",
+                    help="one pass, then exit: 0 if all was well, 2 if anything was refused or a market had no "
+                         "usable observation, even when the round was signed with that market halted")
+    ap.add_argument("--print-pubkey", action="store_true", help="print the x-only public key and exit")
+    ap.add_argument("--create-key", action="store_true",
+                    help="make the key if there is none and nothing was ever signed, print its public key "
+                         "and exit. With --once, go on to one pass, which a new key that `committee` does not "
+                         "list yet cannot make")
+    args = ap.parse_args()
+    cfg = P.load_config(args.config)
+    if args.print_pubkey or args.create_key:
+        print(A.xonly_pubkey(P.load_key(cfg, create=args.create_key)).hex(), flush=True)
+        if args.print_pubkey or not args.once:
+            return 0
+    with P.PerpSigner(cfg) as signer:
+        if args.once:
+            signed = signer.tick()
+            print(json.dumps({"signed": signed, "seq_no": signer.core.seq_no, "errors": signer.errors},
+                             sort_keys=True))
+            return 2 if signer.errors else 0
+        P.say(f"key {signer.key.hex()}; log {signer.journal.logs['rounds']}")
+        signer.run_forever(P.stop_on_signals())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
