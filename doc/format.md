@@ -6,13 +6,13 @@ settles against a price checks the signature itself, in a Simplicity program or
 in a tapscript leaf, against the oracle key it pins. This document defines the
 bytes, and why each is there.
 
-There are two formats. **Format 2** is the one to build on: a Simplicity
-program and a tapscript leaf can both check it. **Format 1** is the format
-Pignus loans were originated against; the signer publishes it beside format 2,
-for the same observations, for as long as loans that expect it are open.
+The signer publishes two single-price formats. A Simplicity program and
+a tapscript leaf can both check **Format 2**. The signer also publishes
+**Format 1** for the same observations while loans that expect it are open.
+For perpetual markets, [Format 3](#format-3) signs a portfolio root.
 
-The reference implementation is `sequentia_oracle/attestation.py` (Python,
-standard library only). `vectors/attestations.json` holds the golden vectors,
+The reference implementation for formats 1 and 2 lives in
+`sequentia_oracle/attestation.py`. `vectors/attestations.json` holds the golden vectors,
 which the Rust reader in
 [`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts)
 (`crates/sequentia-contracts/src/attestation.rs`) reproduces byte for byte, and
@@ -435,6 +435,114 @@ Its JSON form is the line Pignus logs:
 
 The signer writes both formats for one observation with the same time and the
 same integer price: format 1's `price_scale` is `10^precision` of format 2.
+
+## Format 3
+
+A signer commits to all markets at one observation time. The 110-byte
+message uses little-endian integers and has a separate 64-byte BIP340
+signature over the tagged hash with tag `Sequentia/oracle/perp-root`.
+
+| Offset | Bytes | Field |
+|---|---|---|
+| 0 | 1 | Version `0x03` |
+| 1 | 32 | Signer x-only key |
+| 33 | 4 | Unix seconds, at least 500,000,000 |
+| 37 | 1 | Depth `0x08` |
+| 38 | 32 | Markets root |
+| 70 | 8 | Strictly increasing unsigned signer sequence |
+| 78 | 32 | Nonzero beacon program |
+
+### Two openings for one market
+
+Both trees have 256 slots indexed by market id. An empty slot is 32 zero
+bytes. An occupied slot is SHA256 of the entire preimage including the
+`00` byte. Each parent is SHA256 of `01 || left || right`. The eight
+siblings run from the bottom up, consuming index bits least significant
+first. A set bit puts the running hash on the right.
+
+The 101-byte observation preimage is
+
+    00 || id:u16 || base:32 || quote:32 || mark:u64 || twap60:u64
+       || i_fund:i128 || decimals:u8 || flags:u8
+
+Prices range from 1 to 10^16 USD atoms per whole unit. Funding is signed
+in 2^-32 fractions of a USD atom with absolute limit 10^20 * 2^32.
+Only bits 0 (open) and 1 (halted) are defined.
+
+The 77-byte catalog preimage is
+
+    00 || id:u16 || base:32 || quote:32 || decimals:u8 || imr_bps:u16
+       || mmr_bps:u16 || liq_pen_bps:u16 || beta_closed_bps:u16 || regime_class:u8
+
+`perp_catalog.descriptors(seq_asset)` takes the issued SEQ asset id in
+internal byte order. The other bases and USD use the unit tag with the
+exact ASCII names in the catalog. A price tick is 10^-8 USD and one base
+atom is 10^-decimals contracts. These are representation units. The launch
+table specifies no separate order increments or exchange holiday dates.
+
+Use `perp_format3.verify_market` with the trusted catalog root, key, beacon
+and prior sequence. It checks both proofs and binds id, base, quote and
+decimals. Select the descriptor for the requested id. The caller tracks
+the last accepted sequence per key and checks freshness. `median_leaf`
+takes five independently verified observations from distinct signers.
+
+### QuorumStepCert
+
+The protocol defines the checkpoint fields and the tag
+`Sequentia/oracle/perp-qc`. The following little-endian encoding is a
+local convention pending agreement on the checkpoint wire format.
+
+    chain_id:32 || committee_hash:32 || epoch:u64 || prior_minute:u32 || count:u16 || count * row
+    row = id:u16 || i_fund:i128 || F1:i64 || F2:i64 || premium_e8:i64 || open_seconds:u32 || cycle:u32
+
+`chain_id` binds the certificate to one network, and `committee_hash` is
+SHA256 over the concatenated seven committee pubkeys in order, preventing
+cross-network or cross-committee replay. One checkpoint covers the ordered
+market set. Each of the 50-byte rows has a strictly increasing id.
+Non-rolling markets use zero for both legs, roll progress, and contract
+cycle. A signature covers the tagged hash of the entire checkpoint. Each
+signer must persist its choice before publishing a vote and sign at most
+one proposal for that minute. `QuorumStepCert.encode` and `decode` define
+a canonical wire encoding:
+
+    checkpoint_len:u32 || checkpoint || vote_count:u8 || vote_count * (key:32 || sig:64)
+
+`encode` sorts votes strictly ascending by x-only pubkey and rejects
+duplicates; `decode` requires exact length, five to seven votes, and
+strictly ascending pubkeys. Verification checks every vote against the
+pinned seven-key committee, `chain_id`, `committee_hash`, expected epoch,
+exact market list, and previous UTC minute.
+
+### Pricing and freeze
+
+`perp_feed.MarketState.advance` takes the first eleven five-second marks
+and computes the twelfth from the closing observation. Supply the premium
+from `premium_ema`, the reference session flags and, for rolling futures,
+elapsed open seconds and contract `cycle` from the committed monthly
+schedule. The five-session roll clamps progress to 0 through 432,000.
+Within a cycle, roll progress cannot decrease; advancing from `cycle` to
+`cycle + 1` requires the prior roll to be complete (`432,000` seconds)
+and the new cycle to start at `0` seconds, contributing zero roll delta.
+The certified offset subtracts two independently rounded marks at the
+same certified legs and premium and enters funding in the same minute as
+the weight change. With no certificate the last certified funding, weight
+and cycle hold (with `cycle + 1` allowed once the held roll reached
+`432,000` seconds). If a floor-halted certificate is held at unchanged
+`roll_seconds`, `roll_delta` returns zero; advancing progress from a
+floor-halted certificate is rejected.
+
+A close or halt preserves each of mark, TWAP, funding and weight. Keep
+including that leaf in fresh roots. A session open resets premium to zero
+and sets TWAP to mark. Splits and cash dividends apply at the ex-open
+even when the open itself is halted (`flags = 3`); the pending open and
+dividend-funding hold persist until the first unhalted print (`flags = 1`).
+The factor remains a reduced fraction. A distribution at least as large
+as the cum price or a delisting makes the halt permanent.
+
+`vectors/perp-format3.json` contains both openings for WTI, a signed root,
+a two-market checkpoint with five votes, and three roll steps. Regenerate
+it with `tools/gen_perp_vectors.py`. The public test secrets are integers
+1 through 7. The test SEQ id is the byte sequence 0 through 31.
 
 ## Vectors
 
