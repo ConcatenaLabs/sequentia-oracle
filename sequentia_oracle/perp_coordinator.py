@@ -196,7 +196,7 @@ def _read(kind, key, message):
     signer may make there; two claims in one slot are an equivocation."""
     if kind == STEP:
         cp = Checkpoint.decode(message)
-        slot = ("t_prev", cp.chain_id, cp.committee_hash, cp.epoch, cp.step)
+        slot = ("t_prev", cp.chain_id, cp.committee_hash, cp.step)
         return cp.digest(), cp.step, {slot: message}
     if kind == ROOT:
         att = AttestationV3.decode(message)
