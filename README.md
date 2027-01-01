@@ -13,6 +13,7 @@ that signs them.
 |---|---|
 | [`doc/format.md`](doc/format.md) | The attestation formats: format 2, a fixed 142-byte message that Simplicity and tapscript both check, and format 1, which Pignus loans originated against; with the reasoning for every field and what a signature can and cannot authorise |
 | `sequentia_oracle/attestation.py` | The reference implementation of both formats and of BIP340, Python standard library only, in one file that other projects vendor |
+| [Format 3](doc/format.md#format-3) | Perpetual market roots, catalog, quorum checkpoints and pricing in `sequentia_oracle/perp_*.py`. The current signer publishes formats 1 and 2. |
 | `vectors/attestations.json` | Golden vectors, written by `tools/gen_vectors.py`. The Rust reader in [`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts) reproduces them byte for byte, and its harness tests `o1` and `o2` spend them through a Simplicity leaf and a tapscript leaf on regtest, `o2` across a beacon rotation |
 | `bin/sequentia-oracle-signer`, `sequentia_oracle/signer.py`, `sequentia_oracle/feed.py` | The signer: holds the key, reads a price feed, writes both formats to append-only logs, and signs its beacon's rotations. It serves nothing |
 | [`doc/runbook.md`](doc/runbook.md), `deploy/` | Configuration, the systemd unit, and how it runs beside the web process that publishes the logs |
@@ -81,6 +82,7 @@ sequentia-oracle-watcher --config watcher.json                  # slash any orac
 
 ```sh
 python3 tests/test_attestation.py     # BIP340's own vectors, the golden vectors, every refusal
+python3 tests/test_perp_format3.py    # portfolio roots, catalog, certificates and minute steps
 python3 tests/test_signer.py          # the signer against a local feed
 python3 tests/test_bond.py            # the bond's rule, signatures and scripts, the watcher's index, the codec
 python3 tests/test_registry.py        # the registry record the signer signs, and what it refuses

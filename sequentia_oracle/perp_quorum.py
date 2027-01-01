@@ -1,0 +1,137 @@
+# Copyright (c) 2027 The Sequentia developers
+# Distributed under the MIT software license.
+"""One signed checkpoint across markets per UTC minute. See doc/format.md."""
+
+from dataclasses import dataclass
+from struct import Struct
+
+from . import attestation as A
+from .perp_catalog import CATALOG
+from .perp_format3 import MAX_FUND, MIN_TIME, check_int, check_key
+
+TAG = "Sequentia/oracle/perp-qc"
+THRESHOLD = 5
+COMMITTEE_SIZE = 7
+_HEADER = Struct("<QIH")
+_ROW = Struct("<H16sqqqI")
+
+
+def check_step(time):
+    check_int("time", time, MIN_TIME, 2**32 - 1)
+    if time % 60:
+        raise ValueError("expected a UTC minute boundary")
+
+
+@dataclass(frozen=True)
+class Anchor:
+    """The rational weight has the fixed denominator ROLL_SECONDS."""
+    market_id: int
+    i_fund: int
+    f1: int = 0
+    f2: int = 0
+    premium_e8: int = 0
+    roll_seconds: int = 0
+
+    def __post_init__(self):
+        check_int("market_id", self.market_id, 0, len(CATALOG) - 1)
+        check_int("i_fund", self.i_fund, -MAX_FUND, MAX_FUND)
+        for field in ("f1", "f2", "premium_e8"):
+            check_int(field, getattr(self, field), -(2**63), 2**63 - 1)
+        check_int("roll_seconds", self.roll_seconds, 0, CATALOG[self.market_id].roll_seconds)
+        if not CATALOG[self.market_id].roll_seconds and (self.f1 or self.f2):
+            raise ValueError("only rolling markets have futures legs")
+
+    def message(self):
+        return _ROW.pack(self.market_id, self.i_fund.to_bytes(16, "little", signed=True),
+                         self.f1, self.f2, self.premium_e8, self.roll_seconds)
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    epoch: int
+    step: int
+    anchors: tuple[Anchor, ...]
+
+    def __post_init__(self):
+        check_int("epoch", self.epoch, 0, 2**64 - 1)
+        check_step(self.step)
+        if not isinstance(self.anchors, tuple) or not 1 <= len(self.anchors) <= len(CATALOG):
+            raise ValueError("expected a nonempty tuple of market anchors")
+        previous = -1
+        for anchor in self.anchors:
+            if not isinstance(anchor, Anchor) or anchor.market_id <= previous:
+                raise ValueError("market anchors must have strictly increasing ids")
+            previous = anchor.market_id
+
+    def message(self):
+        return (_HEADER.pack(self.epoch, self.step, len(self.anchors))
+                + b"".join(a.message() for a in self.anchors))
+
+    @classmethod
+    def decode(cls, data):
+        if not isinstance(data, bytes) or len(data) < _HEADER.size:
+            raise ValueError("missing checkpoint header")
+        epoch, step, count = _HEADER.unpack_from(data)
+        if count > len(CATALOG) or len(data) != _HEADER.size + count * _ROW.size:
+            raise ValueError("wrong checkpoint length")
+        rows = _ROW.iter_unpack(data[_HEADER.size:])
+        anchors = tuple(Anchor(mid, int.from_bytes(fund, "little", signed=True),
+                               f1, f2, premium, seconds)
+                        for mid, fund, f1, f2, premium, seconds in rows)
+        return cls(epoch, step, anchors)
+
+    def digest(self):
+        return A.tagged_hash(TAG, self.message())
+
+    def sign(self, secret, aux=bytes(32)):
+        """Return one vote. The signer must persist its choice before releasing it."""
+        return A.xonly_pubkey(secret), A.schnorr_sign(secret, self.digest(), aux)
+
+
+@dataclass(frozen=True)
+class QuorumStepCert:
+    checkpoint: Checkpoint
+    votes: tuple[tuple[bytes, bytes], ...]
+
+    def verify(self, committee, *, epoch, step, market_ids):
+        """Check every vote against seven independently pinned keys and exact context."""
+        if not isinstance(self.checkpoint, Checkpoint) or not isinstance(self.votes, tuple):
+            return False
+        if not THRESHOLD <= len(self.votes) <= COMMITTEE_SIZE:
+            return False
+        try:
+            check_int("epoch", epoch, 0, 2**64 - 1)
+            check_step(step)
+            ids = tuple(market_ids)
+            for mid in ids:
+                check_int("market_id", mid, 0, len(CATALOG) - 1)
+            if (self.checkpoint.epoch != epoch or self.checkpoint.step != step
+                    or tuple(a.market_id for a in self.checkpoint.anchors) != ids):
+                return False
+            keys = tuple(committee)
+            if len(keys) != COMMITTEE_SIZE or len(set(keys)) != COMMITTEE_SIZE:
+                return False
+            for key in keys:
+                check_key(key)
+            digest = self.checkpoint.digest()
+            seen = set()
+            for key, signature in self.votes:
+                if not isinstance(key, bytes) or key not in keys or key in seen:
+                    return False
+                if not isinstance(signature, bytes) or not A.schnorr_verify(key, digest, signature):
+                    return False
+                seen.add(key)
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    def anchor_for(self, market_id, *, committee, epoch, next_step, market_ids):
+        """Only t[k-1] may authorize the step at t[k]."""
+        check_step(next_step)
+        check_int("market_id", market_id, 0, len(CATALOG) - 1)
+        if not self.verify(committee, epoch=epoch, step=next_step - 60, market_ids=market_ids):
+            raise ValueError("invalid quorum step certificate")
+        for anchor in self.checkpoint.anchors:
+            if anchor.market_id == market_id:
+                return anchor
+        raise ValueError("market missing from checkpoint")
