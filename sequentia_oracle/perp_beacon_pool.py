@@ -8,7 +8,8 @@ nothing: the caller reports what confirmed. A coin is
     ACTIVE     free to lease
     LEASED     reserved for one co-spend until released, committed or due
     ROTATING   handed to the caller to move to a new program
-    SPENT      gone, and never accepted back
+    SPENT      gone, and never accepted back while retained; drop_spent() forgets
+               spent records once buried too deep to be reported again
 
 A co-spend at input k recreates the coin at output 2k under the same program,
 so the successor keeps its predecessor's rotation time. Otherwise anyone could
@@ -98,6 +99,7 @@ class BeaconPool:
         for i, outpoint in enumerate(sorted(programs)):
             batch = i % batches
             due = start + tau_rot * (batch + 1) // batches
+            check_int("due", due, 0, 2**32 - 1)
             self._coins[outpoint] = BeaconCoin(outpoint, programs[outpoint], batch, due)
         self._leases = {}
         self._retired = set()
@@ -208,6 +210,7 @@ class BeaconPool:
         if program == coin.program or program in self._retired:
             raise ValueError("a rotation moves the beacon to a new program")
         due = coin.due + self.tau_rot * ((now - coin.due) // self.tau_rot + 1)
+        check_int("due", due, 0, 2**32 - 1)
         successor = self._succeed(coin, txid, input_index, program=program, due=due)
         self._retired.add(coin.program)
         return successor

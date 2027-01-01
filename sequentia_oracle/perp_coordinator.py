@@ -52,6 +52,7 @@ class QuorumCoordinator:
         self.epoch = epoch
         self.step = None
         self.certified = None
+        self._certs = {}
         self._observations = {}
         self._votes = {}
 
@@ -164,15 +165,15 @@ class QuorumCoordinator:
                                step=self.step, market_ids=self.market_ids):
                 raise ValueError("invalid quorum step certificate")
             self.certified = cert
-        return self.certified if self.certified.checkpoint == checkpoint else None
+            self._certs[cert.checkpoint.step] = cert
+        existing = self._certs.get(self.step)
+        return existing if existing is not None and existing.checkpoint == checkpoint else None
 
     def cert_for(self, next_step):
         """The `cert` argument of MarketState.advance at `next_step`: None, which
         means hold, unless the minute just before it is the one certified."""
         check_step(next_step)
-        if self.certified is None or self.certified.checkpoint.step != next_step - 60:
-            return None
-        return self.certified
+        return self._certs.get(next_step - 60)
 
 
 def _check_vote(vote):
@@ -195,10 +196,11 @@ def _read(kind, key, message):
     signer may make there; two claims in one slot are an equivocation."""
     if kind == STEP:
         cp = Checkpoint.decode(message)
-        return cp.digest(), cp.step, {("t_prev", cp.step): message}
+        slot = ("t_prev", cp.chain_id, cp.committee_hash, cp.epoch, cp.step)
+        return cp.digest(), cp.step, {slot: message}
     if kind == ROOT:
         att = AttestationV3.decode(message)
-        slots = {("time", att.time): message, ("seq_no", att.seq_no): att.markets_root}
+        slots = {("time", att.time): message, ("seq_no", att.seq_no): (att.markets_root, att.beacon)}
     elif kind == PRICE:
         att = A.AttestationV2.decode(message)
         slots = {("price", att.base, att.quote, att.precision, att.time): att.price}
@@ -284,7 +286,7 @@ class EquivocationDetector:
             raise ValueError("invalid signature")
         if (kind, key, message) in self._messages:
             return None
-        self._messages[kind, key, message] = time
+        self._messages[kind, key, message] = (time, signature)
         found = []
         for slot, claim in slots.items():
             # Any two differing claims include one that differs from the first,
@@ -303,5 +305,11 @@ class EquivocationDetector:
     def forget_before(self, time):
         """Drop messages observed for times before `time`, to bound memory."""
         check_int("time", time, 0, 2**32 - 1)
-        self._messages = {k: t for k, t in self._messages.items() if t >= time}
-        self._first = {k: v for k, v in self._first.items() if v[0] >= time}
+        kept = {k: v for k, v in self._messages.items() if v[0] >= time}
+        self._messages = kept
+        rebuilt = {}
+        for (kind, key, message), (msg_time, sig) in sorted(kept.items(), key=lambda kv: kv[1][0]):
+            _, _, slots = _read(kind, key, message)
+            for slot, claim in slots.items():
+                rebuilt.setdefault((kind, key, slot), (msg_time, claim, (message, sig)))
+        self._first = rebuilt

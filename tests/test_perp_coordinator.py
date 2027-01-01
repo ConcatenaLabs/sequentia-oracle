@@ -508,8 +508,9 @@ class Equivocations(unittest.TestCase):
         self.assertIsNone(self.d.observe_vote(one, v1))
         self.assertIsNone(self.d.observe_vote(two, two.sign(SECRETS[1])))
         evidence = self.d.observe_vote(two, v2)
-        self.assertEqual(evidence, K.Equivocation(K.STEP, KEYS[0], ("t_prev", STEP),
-                                                  (one.message(), v1[1]), (two.message(), v2[1])))
+        self.assertEqual(evidence, K.Equivocation(
+            K.STEP, KEYS[0], ("t_prev", one.chain_id, one.committee_hash, one.epoch, STEP),
+            (one.message(), v1[1]), (two.message(), v2[1])))
         self.assertTrue(evidence.verify() and evidence.bond_slashable)
         later = checkpoint(STEP + 60, fund=2)
         self.assertIsNone(self.d.observe_vote(later, later.sign(SECRETS[0])))
@@ -525,6 +526,51 @@ class Equivocations(unittest.TestCase):
         self.assertTrue(evidence.verify() and evidence.bond_slashable)
         # The deployed bond's own rule agrees.
         self.assertIsNone(B.conflict(KEYS[0], one.to_dict(), two.to_dict()))
+
+    def test_review_fix_regressions(self):
+        # forget_before rebuilds _first from surviving messages sharing seq_no.
+        d = K.EquivocationDetector(KEYS)
+        m1 = self.root
+        m2 = self.resign(self.root, time=STEP + 60)
+        m3 = self.resign(self.root, time=STEP + 120, markets_root=b"\x02" * 32)
+        self.assertIsNone(d.observe_root(m1))
+        self.assertIsNone(d.observe_root(m2))
+        d.forget_before(STEP + 60)
+        ev = d.observe_root(m3)
+        self.assertIsNotNone(ev)
+        self.assertEqual((ev.slot, ev.bond_slashable), (("seq_no", 5), True))
+        self.assertTrue(ev.verify())
+
+        # Reused seq_no with same root and different beacon at different time is flagged.
+        d2 = K.EquivocationDetector(KEYS)
+        self.assertIsNone(d2.observe_root(m1))
+        ev_beacon = d2.observe_root(self.resign(self.root, time=STEP + 60, beacon=beacon(2)))
+        self.assertIsNotNone(ev_beacon)
+        self.assertEqual((ev_beacon.slot, ev_beacon.bond_slashable), (("seq_no", 5), False))
+
+        # Checkpoint votes for different epochs at the same step do not conflict.
+        d3 = K.EquivocationDetector(KEYS)
+        cp1 = checkpoint(STEP, fund=1)
+        cp2 = K.Checkpoint(cp1.chain_id, cp1.committee_hash, cp1.epoch + 1, cp1.step, cp1.anchors)
+        self.assertIsNone(d3.observe_vote(cp1, cp1.sign(SECRETS[0])))
+        self.assertIsNone(d3.observe_vote(cp2, cp2.sign(SECRETS[0])))
+
+        # QuorumCoordinator retains earlier certified steps for cert_for.
+        c = K.QuorumCoordinator(KEYS, SERVED, chain_id=CHAIN, epoch=7)
+        c.begin_step(STEP)
+        for s in SECRETS[:5]:
+            c.submit_vote(cp1, cp1.sign(s))
+        cp_next = checkpoint(STEP + 60, fund=2)
+        c.begin_step(STEP + 60)
+        for s in SECRETS[:5]:
+            c.submit_vote(cp_next, cp_next.sign(s))
+        self.assertEqual(c.cert_for(STEP + 60).checkpoint, cp1)
+        self.assertEqual(c.cert_for(STEP + 120).checkpoint, cp_next)
+
+        # BeaconPool rejects initial due exceeding u32 range.
+        coins = [(txid(i), 0, beacon(1)) for i in range(64)]
+        with self.assertRaises(ValueError):
+            U.BeaconPool(coins, 2**32 - 1)
 
     def test_compatible_messages(self):
         self.d.observe_root(self.root)
