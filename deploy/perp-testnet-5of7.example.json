@@ -1,0 +1,52 @@
+{
+  "_note": "A 5-of-7 shared-proposal format-3 testnet signer config (signer 1 of 7). Every key is described in doc/runbook.md, The format-3 signer. Keys starting with _ are comments. Replace the public test committee keys (1*G..7*G), asset ids, and placeholder hostnames before testnet deployment.",
+  "keyfile": "/root/sequentia/oracle-signer/perp-1/oracle.key",
+  "log": "/root/sequentia/perp-data/1/perp-rounds.log",
+  "beacon_log": "/root/sequentia/perp-data/1/perp-beacon.log",
+  "state": "/root/sequentia/oracle-signer/perp-1/state.json",
+  "committee": [
+    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+    "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+    "2f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4",
+    "fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556",
+    "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"
+  ],
+  "chain_id": "0000000000000000000000000000000000000000000000000000000000000001",
+  "epoch": 0,
+  "_seq_note": "The chain's issued SEQ asset id, as the node prints it.",
+  "seq_asset": "0000000000000000000000000000000000000000000000000000000000000004",
+  "source": {
+    "type": "http",
+    "url": "http://127.0.0.1:8088/perp-snapshot"
+  },
+  "certs": "https://perp-watcher.testnet.example/perp-certs.log",
+  "_peers_note": "All seven signers' published perp-rounds.log endpoints for deterministic 5-of-7 QuorumStepCert checkpoint-proposal agreement.",
+  "peers": [
+    "https://perp-signer-1.testnet.example/perp-rounds.log",
+    "https://perp-signer-2.testnet.example/perp-rounds.log",
+    "https://perp-signer-3.testnet.example/perp-rounds.log",
+    "https://perp-signer-4.testnet.example/perp-rounds.log",
+    "https://perp-signer-5.testnet.example/perp-rounds.log",
+    "https://perp-signer-6.testnet.example/perp-rounds.log",
+    "https://perp-signer-7.testnet.example/perp-rounds.log"
+  ],
+  "leader_timeout": 15,
+  "_tolerances_note": "Peer proposal verification tolerances: mark/TWAP/leg deviation in bps (100), premium in 10^-8 units (50000 = 5 bps), hourly funding rate in 10^-8 units (15000 = 1.5 bps/hr), and futures F2 - F1 spread in bps (20).",
+  "max_deviation_bps": 100,
+  "max_premium_e8": 50000,
+  "max_funding_rate_e8": 15000,
+  "max_spread_bps": 20,
+  "_beacon_note": "At least 64 one-atom beacon UTXOs ({txid, vout, nonce} with nonce i mod 6 in sorted outpoint order) rotated across 6 staggered batches over a 180-second period (one batch every 30 seconds).",
+  "beacon": {
+    "coins": "/root/sequentia/oracle-signer/perp-1/beacon-coins.json",
+    "events": "/root/sequentia/oracle-signer/perp-1/beacon-events.log",
+    "batches": 6,
+    "tau_rot": 180
+  },
+  "poll": 5,
+  "max_age": 120,
+  "timeout": 10,
+  "_watcher_note": "Pair with deploy/perp-watcher.example.json for 5-of-7 bundle/QuorumStepCert aggregation and seqdex/oracle-bond-v2 equivocation slashing."
+}

@@ -86,6 +86,7 @@ sequentia-oracle-watcher --config watcher.json                  # slash any orac
 python3 tests/test_attestation.py     # BIP340's own vectors, the golden vectors, every refusal
 python3 tests/test_perp_format3.py    # portfolio roots, catalog, certificates and minute steps
 python3 tests/test_perp_daemon.py     # the format-3 signer and watcher, restarts and slashes, offline
+python3 tests/test_perp_e2e.py        # 5-of-7 committee across all 25 markets, rotations and slashes, offline
 python3 tests/test_signer.py          # the signer against a local feed
 python3 tests/test_bond.py            # the bond's rule, signatures and scripts, the watcher's index, the codec
 python3 tests/test_registry.py        # the registry record the signer signs, and what it refuses
