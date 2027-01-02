@@ -1039,8 +1039,11 @@ class PerpSigner:
                     cert_required = False
                 else:
                     p_cp = None
-                    cert_required = core.cert_step > 0
-            elif p_cp is None and cert_required and valid_core_cp is not None:
+                    cert_required = (core.cert_step > 0
+                                     and self._matches_context(pending.proposal.checkpoint))
+            elif p_cp is not None:
+                cert_required = False
+            elif cert_required and valid_core_cp is not None:
                 p_cp = valid_core_cp
                 cert_required = False
             if p_cp != pending.cert_checkpoint or cert_required != pending.cert_required:
@@ -1822,8 +1825,8 @@ class PerpSigner:
         if found is None:
             return None
         step, observed = found
-        if core.cert_checkpoint is not None and not self._matches_context(core.cert_checkpoint):
-            core.cert_checkpoint = None
+        self._normalize_core(core)
+        old_pending = core.pending
         cert = self._certificate(step, errors, min_step=max(MIN_TIME, core.cert_step))
         if cert is not None and cert.checkpoint.step < core.cert_step:
             cert = None
@@ -1888,9 +1891,12 @@ class PerpSigner:
             return compact_json(round_record(attestation, leaves, checkpoint, vote, coin))
         proposal = CheckpointProposal(self.key, tree.root, core.seq_no,
                                       checkpoint).sign(self._secret, os.urandom(32))
+        cert_required = (old_pending is not None and old_pending.cert_required
+                         and cert_cp is None)
         core.pending = PendingRound(attestation, proposal, cert_cp, tuple(unusable),
                                     tuple(dividend_opens), published_at=None,
-                                    roll_targets=tuple(roll_targets))
+                                    roll_targets=tuple(roll_targets),
+                                    cert_required=cert_required)
         return compact_json(proposal_record(attestation, leaves, proposal, coin))
 
     def tick(self):

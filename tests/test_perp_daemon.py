@@ -2941,6 +2941,144 @@ class SharedProposals(Offline):
         self.assertEqual(S.vote_of(self.log(follower)[-1])[0], l1_prop.checkpoint)
         sf_c.close()
 
+    def test_legacy_cert_required_persists_across_step_rollover_until_cert_recovered(self):
+        w = self.watcher()
+        step3 = T0 + 180
+        step4 = T0 + 240
+        btc_plan = {T0: 100, T0 + 60: 101, T0 + 120: 102, step3: 103, step4: 104}
+        src = LiveSource(
+            self.clock,
+            lambda st: live_markets(btc_plan[st], premium_e8=20_000, open_seconds=0, cycle=0),
+        )
+
+        def make_s(i, **extra):
+            cfg_b = signer_config(self.base, i)["beacon"] | {"tau_rot": 3600}
+            return self.peer_signer(i, src, beacon=cfg_b, **extra)
+
+        for st in (T0, T0 + 60):
+            self.clock.now = st
+            for i in range(1, 8):
+                s = make_s(i)
+                s.tick()
+                s.close()
+            self.clock.now = st + 15
+            for i in range(1, 8):
+                s = make_s(i)
+                s.tick()
+                s.close()
+            self.assertEqual(w.round()["certs"], 1)
+
+        l0_3 = Q.slot_leader(step3, 0, epoch=7)
+        l1_3 = Q.slot_leader(step3, 1, epoch=7)
+        l0_4 = Q.slot_leader(step4, 0, epoch=7)
+        l1_4 = Q.slot_leader(step4, 1, epoch=7)
+        follower = next(i for i in range(1, 8) if i not in {l0_3, l1_3, l0_4, l1_4})
+
+        # At T0 + 120, signers adopt cert_b (step = T0 + 60).
+        self.clock.now = T0 + 120
+        for i in range(1, 8):
+            s = make_s(i)
+            self.assertEqual(s.tick(), 1)
+            s.close()
+        self.clock.now = T0 + 120 + 15
+        for i in range(1, 8):
+            s = make_s(i)
+            s.tick()
+            s.close()
+
+        certs_all = self.out("certs")
+        cp_a = Q.QuorumStepCert.decode(bytes.fromhex(certs_all[0]["cert"])).checkpoint
+        cp_b = Q.QuorumStepCert.decode(bytes.fromhex(certs_all[1]["cert"])).checkpoint
+        self.assertNotEqual(cp_a.anchors[0].i_fund, cp_b.anchors[0].i_fund)
+        stale_only = os.path.join(self.base, "only-a-rollover.log")
+        missing_certs = os.path.join(self.base, "missing-certs-rollover.log")
+        append(stale_only, certs_all[0])
+
+        # Follower signs Phase 1 at step3, then has legacy state: core.cert_step = B,
+        # core.cert_checkpoint = None, pending.cert_checkpoint = A < B, and local funding = A.
+        self.clock.now = step3
+        sf = make_s(follower, certs=missing_certs)
+        self.assertEqual(sf.tick(), 1)
+        sf.close()
+        f_state_path = log_path(self.base, follower) + ".state"
+        tampered = json.loads(Path(f_state_path).read_text())
+        tampered["data"]["core"].pop("cert_checkpoint", None)
+        tampered["data"]["core"]["pending"]["cert_checkpoint"] = cp_a.message().hex()
+        for mid_k, p_d in tampered["data"]["core"]["markets"].items():
+            a_mid = cp_a.anchors[int(mid_k)]
+            leaf_obj = P.MarketLeaf.decode(bytes.fromhex(p_d["leaf"]))
+            p_d["leaf"] = replace(leaf_obj, i_fund=a_mid.i_fund).preimage().hex()
+            p_d["certified"] = [a_mid.i_fund, a_mid.roll_seconds, a_mid.cycle]
+        Path(f_state_path).write_text(json.dumps(tampered))
+
+        self.clock.now = step3 + 20
+        sf_3 = make_s(follower, certs=stale_only)
+        self.assertTrue(sf_3.core.pending.cert_required)
+        self.assertEqual(sf_3.tick(), 0)
+        self.assertLess(sf_3.core.voted_step, step3)
+
+        # At step4 = step3 + 60, rank-0 leader l0_4 proposes from stale/uncertified A baseline
+        # while rank-1 leader l1_4 proposes from valid B baseline.
+        self.clock.now = step4
+        sl1 = make_s(l1_4, certs=missing_certs)
+        self.assertEqual(sl1.tick(), 1)
+        sl1.close()
+
+        l0_state_path = log_path(self.base, l0_4) + ".state"
+        l0_saved = json.loads(Path(l0_state_path).read_text())
+        l0_saved["data"]["core"]["cert_step"] = T0
+        l0_saved["data"]["core"]["cert_checkpoint"] = cp_a.message().hex()
+        for mid_k, p_d in l0_saved["data"]["core"]["markets"].items():
+            a_mid = cp_a.anchors[int(mid_k)]
+            p_d["certified"] = [a_mid.i_fund, a_mid.roll_seconds, a_mid.cycle]
+        Path(l0_state_path).write_text(json.dumps(l0_saved))
+        sl0 = make_s(l0_4, certs=stale_only)
+        self.assertEqual(sl0.tick(), 1)
+        sl0.close()
+        l0_prop4 = next(S.proposal_of(r) for r in self.log(l0_4)
+                        if "proposal" in r and r["time"] == step4)
+        l1_prop4 = next(S.proposal_of(r) for r in self.log(l1_4)
+                        if "proposal" in r and r["time"] == step4)
+        self.assertEqual(l0_prop4.checkpoint.anchors[0].i_fund, cp_a.anchors[0].i_fund)
+        self.assertEqual(l1_prop4.checkpoint.anchors[0].i_fund, cp_b.anchors[0].i_fund)
+
+        # Follower rolls over from step3 to step4 with certificates still unavailable:
+        # Phase 1 signs step4, preserves cert_required=True, and Phase 2 still withholds voting.
+        self.assertEqual(sf_3.tick(), 1)
+        self.assertEqual(sf_3.core.step, step4)
+        self.assertIsNotNone(sf_3.core.pending)
+        self.assertIsNone(sf_3.core.pending.cert_checkpoint)
+        self.assertTrue(sf_3.core.pending.cert_required)
+        self.assertLess(sf_3.core.voted_step, step4)
+        sf_3.close()
+
+        # After reopen and leader grace at step4 + 20 with certs still unavailable, cert_required
+        # remains True and voting on l0_4's uncertified/stale-A proposal is still withheld.
+        self.clock.now = step4 + 20
+        sf_4 = make_s(follower, certs=stale_only)
+        self.assertTrue(sf_4.core.pending.cert_required)
+        self.assertEqual(sf_4.tick(), 0)
+        self.assertTrue(sf_4.core.pending.cert_required)
+        self.assertLess(sf_4.core.voted_step, step4)
+        sf_4.close()
+
+        # An epoch change on that persisted cert_required=True state clears cert_required.
+        step4_state_bytes = Path(f_state_path).read_bytes()
+        sf_e8 = make_s(follower, certs=missing_certs, epoch=8)
+        self.assertFalse(sf_e8.core.pending.cert_required)
+        sf_e8.close()
+        Path(f_state_path).write_bytes(step4_state_bytes)
+
+        # Once cert B becomes readable again, cert_required clears and follower votes for l1_4.
+        self.clock.now = step4 + 25
+        sf_rec = make_s(follower)
+        self.assertEqual(sf_rec.tick(), 1)
+        self.assertEqual(sf_rec.core.voted_step, step4)
+        self.assertIsNone(sf_rec.core.pending)
+        self.assertEqual(sf_rec.core.cert_checkpoint, cp_b)
+        self.assertEqual(S.vote_of(self.log(follower)[-1])[0], l1_prop4.checkpoint)
+        sf_rec.close()
+
     def test_step_rollover_promotes_highest_authenticated_seq_no_to_prior_roots(self):
         step = T0
         while (Q.slot_leader(step + 60, 0, epoch=7) != 3

@@ -162,6 +162,9 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                                 + delta_roll * Q32)
                     if anchor.i_fund != expected:
                         raise ValueError(f"market {mid} rolling funding disagrees with certified step")
+                elif mid in dividend_ids:
+                    if anchor.i_fund != prev_anchor.i_fund:
+                        raise ValueError(f"market {mid} funding disagrees with certified step")
                 else:
                     clamped_p = min(2_000_000, max(-2_000_000, anchor.premium_e8))
                     approx = round_half_away(leaf.mark * E8, E8 + clamped_p)
@@ -171,8 +174,7 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                         and anchor.i_fund == prev_anchor.i_fund + base_funding(idx, anchor.premium_e8)
                         for idx in range(low, approx + 3)
                     )
-                    frozen_ok = mid in dividend_ids and anchor.i_fund == prev_anchor.i_fund
-                    if not (accrued_ok or frozen_ok):
+                    if not accrued_ok:
                         raise ValueError(f"market {mid} funding disagrees with certified step")
             elif prev_anchor is not None:
                 if market.roll_seconds:
@@ -227,17 +229,7 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                 if anchor.i_fund != local_anchor.i_fund:
                     raise ValueError(f"market {mid} uncertified funding disagrees with local state")
             elif mid in dividend_ids:
-                if accrues:
-                    clamped_lp = min(2_000_000, max(-2_000_000, local_anchor.premium_e8))
-                    local_idx = max(1, round_half_away(local_leaf.mark * E8, E8 + clamped_lp))
-                    max_idx = (local_idx * (10_000 + max_deviation_bps)) // 10_000 + 2
-                    max_rate = min(50_000, abs(local_rate) + eff_funding_rate_e8)
-                    step_bound = (max_idx * max_rate * Q32) // (60 * E8) + 2
-                    if (abs(anchor.i_fund - prev_anchor.i_fund) > step_bound
-                            or abs(anchor.i_fund - local_anchor.i_fund) > step_bound):
-                        raise ValueError(
-                            f"market {mid} dividend-open funding deviates beyond tolerance")
-                elif anchor.i_fund != prev_anchor.i_fund:
+                if anchor.i_fund != prev_anchor.i_fund:
                     raise ValueError(
                         f"market {mid} dividend-open funding deviates beyond tolerance")
             elif accrues and leaf.flags == SESSION_OPEN:

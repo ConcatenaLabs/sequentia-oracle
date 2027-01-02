@@ -1120,6 +1120,20 @@ class Proposals(unittest.TestCase):
             dividend_opens=(8,),
         )
 
+        # Even ordinary one-minute base_funding accrual at zero premium is rejected on an
+        # accruing (step - 60) ex-dividend open, both with and without local leaves.
+        accrued_div_fund = base_fund + F.base_funding(100 * F.E8, 0)
+        self.assertNotEqual(accrued_div_fund, base_fund)
+        acc_prop, acc_att, acc_open = make_div_prop(accrued_div_fund, nvda_prem=0)
+        for kw in (dict(local_leaves=local_leaves, local_anchors=local_anchors), {}):
+            self.assertRaises(
+                ValueError, K.verify_proposal,
+                acc_prop, acc_att, acc_open,
+                committee=KEYS, descriptors=eq_served, chain_id=CHAIN, epoch=7, step=STEP + 60,
+                cert=cert_pre, beacon=beacon(leader), max_deviation_bps=100,
+                dividend_opens=(8,), **kw,
+            )
+
     def test_tolerance_scale_and_global_deviation_cap(self):
         self.assertEqual(K.DEFAULT_MAX_PREMIUM_E8, 50_000)
         leader, follower = 1, 2
