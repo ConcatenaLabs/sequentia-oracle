@@ -291,10 +291,10 @@ output has `signed` and `errors`.
 | `seq_asset` | required | the issued SEQ asset id, as the node prints it |
 | `source` | required | `{"type": "http", "url": ...}`, `{"type": "file", "path": ...}` or `{"type": "static", "markets": {...}}` |
 | `beacon` | required | the beacon pool (below) |
-| `certs` | none | the watcher's `perp-certs.log`, a path or a URL. Without it funding never accrues and a futures roll never advances |
-| `peers` | none | the signers' `perp-rounds.log` paths or URLs for the shared checkpoint-proposal step before vote signing |
-| `leader_timeout`, `max_deviation_bps` | 15, 100 | seconds after publishing this signer's own proposal before rotating to the next deterministic slot leader, and the largest basis-point mark/TWAP/leg deviation accepted on a peer proposal |
-| `max_premium_e8`, `max_funding_rate_e8`, `max_spread_bps` | 25000, 15000, 20 | tight tolerances on proposed premium (`10^-8`), hourly funding rate (`10^-8`), and futures `F2 - F1` spread (bps), capped by `max_deviation_bps` |
+| `certs` | none | the watcher's `perp-certs.log`, a path or a URL. Exact `step - 60` authorizes funding accrual and roll progress; an older valid certificate sets the held baseline without accruing. Without `certs`, funding never accrues and a futures roll never advances |
+| `peers` | none | the signers' `perp-rounds.log` paths or URLs for shared checkpoint-proposal agreement. Without `peers`, each round logs root and vote on one line; with `peers`, phase 1 flushes root and `proposal`, and phase 2 appends a separate `"kind": "vote"` line once the winning proposal verifies |
+| `leader_timeout`, `max_deviation_bps` | 15, 100 | seconds after flushing this signer's phase-1 proposal before unlocking the next deterministic slot leader, and the largest basis-point mark/TWAP/leg deviation accepted on a peer proposal (also capping the three sub-tolerances below, with `1 bp = 10000` in `10^-8` units) |
+| `max_premium_e8`, `max_funding_rate_e8`, `max_spread_bps` | 50000, 15000, 20 | tolerances on proposed premium (`50000 = 5 bps` in `10^-8` units), hourly funding rate (`15000 = 1.5 bps/hr` in `10^-8` units), and futures `F2 - F1` spread (`20 bps`); both default and explicit settings are capped by `max_deviation_bps` |
 | `log`, `beacon_log` | `perp-rounds.log`, `perp-beacon.log` beside the key | what to publish |
 | `state` | `log` with `.state` added | back it up with the key, and never restore an old copy |
 | `poll`, `max_age`, `timeout` | 5, 120, 10 | seconds: between passes, the oldest minute to sign (0 for any), and for one read. A source that stops is reported once its minute is older than `max_age` |
@@ -357,6 +357,13 @@ changes nothing.
 Each round names the program of the free coin that stays longest, and sets that
 coin aside (`beacon_coin` in the record). A coin that is spent, rotating, due or
 already set aside is never chosen. With none left, nothing is signed.
+
+With `peers` set, phase 1 commits and flushes the Format 3 root and
+`CheckpointProposal` before reading any peer log. If `step - 60` arrives in
+`certs` only mid-minute (after phase 1 already committed held leaves), phase 2
+refreshes the persisted certificate baseline without rewriting phase 1; at most
+that single minute misses a certificate before the committee converges on the
+held baseline at `step + 60` and resumes accrual after the next certificate.
 
 ### What a restart does
 

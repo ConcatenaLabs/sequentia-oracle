@@ -513,18 +513,22 @@ strictly ascending pubkeys. Verification checks every vote against the
 pinned seven-key committee, `chain_id`, `committee_hash`, expected epoch,
 exact market list, and previous UTC minute.
 
-Before casting a vote, signers publish a domain-separated
-`CheckpointProposal` signed with BIP340 over the tagged hash under
+Without `peers` (standalone mode, for single-feed smoke tests), a signer
+publishes its Format 3 root, openings and own `Sequentia/oracle/perp-qc`
+vote on one JSON line. With `peers` configured (shared-proposal mode),
+signers first flush a domain-separated `CheckpointProposal` record signed
+with BIP340 over the tagged hash under
 `PROPOSAL_TAG = "Sequentia/oracle/perp-proposal"`:
 
     proposer:32 || markets_root:32 || seq_no:u64 || checkpoint
 
 `proposer`, `markets_root` and `seq_no` bind the proposal to the signer's
-Format 3 root for that minute. Peers verify the root, all 25 Merkle
-openings, certified funding and roll progression, and local price,
-spread, premium and funding bounds before casting their single
-`Sequentia/oracle/perp-qc` vote for the deterministic slot leader's (or
-unlocked fallback leader's) checkpoint.
+Format 3 root for that minute. In phase 2, peers verify the root, all 25
+Merkle openings, certified funding and roll progression, and local price,
+spread, premium and funding-rate bounds (both default and explicit settings
+capped by `max_deviation_bps`) before appending a separate `"kind": "vote"`
+record carrying their single `Sequentia/oracle/perp-qc` signature for the
+deterministic slot leader's (or unlocked fallback leader's) checkpoint.
 
 ### Pricing and freeze
 
@@ -538,14 +542,22 @@ Within a cycle, roll progress cannot decrease; advancing from `cycle` to
 and the new cycle to start at `0` seconds, contributing zero roll delta.
 The certified offset subtracts two independently rounded marks at the
 same certified legs and premium and enters funding in the same minute as
-the weight change. With no certificate the last certified funding, weight
-and cycle hold (with `cycle + 1` allowed once the held roll reached
-`432,000` seconds). If a floor-halted certificate is held at unchanged
-`roll_seconds`, `roll_delta` returns zero; advancing progress from a
-floor-halted certificate is rejected.
+the weight change. Only an exact `step - 60` certificate authorizes
+funding accrual and within-cycle roll advancement. An older valid
+certificate (`< step - 60`) updates the persisted hold baseline without
+accruing funding or advancing within-cycle weight, and permits a held
+handoff to `(0, cycle + 1)` once the certified prior cycle reached
+`432,000` seconds. If a `step - 60` certificate arrives only mid-minute
+after a signer already flushed phase 1 with held leaves, that signer's
+phase-1 root stays immutable (at most one transient missed certificate
+minute before the committee re-converges on the held baseline at the next
+minute). If a floor-halted certificate is held at unchanged `roll_seconds`,
+`roll_delta` returns zero; advancing progress from a floor-halted
+certificate is rejected.
 
-A close or halt preserves each of mark, TWAP, funding and weight. Keep
-including that leaf in fresh roots. A session open resets premium to zero
+A close or halt preserves each of mark, TWAP, funding and weight, and any
+non-open proposal must match the full certified anchor. Keep including that
+leaf in fresh roots. A session open resets premium to zero
 and sets TWAP to mark. Splits and cash dividends apply at the ex-open
 even when the open itself is halted (`flags = 3`); the pending open and
 dividend-funding hold persist until the first unhalted print (`flags = 1`).

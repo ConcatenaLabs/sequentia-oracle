@@ -8,7 +8,10 @@ It holds the oracle key, serves nothing and talks to no node. Each tick it
     1. reads what confirmed on chain from the beacon event file,
     2. starts the rotation of one overdue beacon batch,
     3. reads the source, and for a minute it has not signed yet advances every
-       market, signs the root and the vote, and publishes both as one line.
+       market: without `peers` it signs the root and its own vote as one line;
+       with `peers` it flushes the root and a `CheckpointProposal` line first,
+       then verifies peer logs and appends a separate `"kind": "vote"` line once
+       the slot leader's (or timed-out fallback leader's) proposal qualifies.
 
 Two roots at one time or sequence, or two votes for one minute, burn 95% of the
 signer's bond. So everything a tick signs is in the state file before any of it
@@ -66,6 +69,22 @@ KEEP_SPENT = 1024
 CLOCK_TOLERANCE = 5
 LEADER_TIMEOUT = 15
 MAX_FAILURES = 5
+MAX_ROOTS_PER_KEY_STEP = 4
+MAX_RECORDS_PER_KEY_STEP = 4
+MAX_BAD_CACHE = 8192
+
+_peer_reading_lock = threading.Lock()
+_peer_reading = set()
+
+
+def _remember_bad(cache, key, value=True):
+    if key not in cache and len(cache) >= MAX_BAD_CACHE:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def _peer_key(peer):
+    return peer if peer.startswith(("http://", "https://")) else os.path.abspath(peer)
 
 
 class RoundRefused(ValueError):
@@ -551,6 +570,19 @@ class Priced:
         return cls(state, tuple(d["legs"]))
 
 
+def _sync_certified_priced(priced, anchor):
+    """Align persisted market state with a verified certified `anchor`."""
+    s = priced.state
+    certified = (anchor.i_fund, anchor.roll_seconds, anchor.cycle)
+    if s.leaf.flags == SESSION_OPEN:
+        return replace(priced, state=replace(s, certified=certified))
+    handoff_held = s.cycle == anchor.cycle + 1 and anchor.roll_seconds == ROLL_SECONDS
+    kept_cycle = s.cycle if handoff_held else anchor.cycle
+    legs = (anchor.f1, anchor.f2) if CATALOG[anchor.market_id].roll_seconds else priced.legs
+    return Priced(replace(s, premium_e8=anchor.premium_e8, certified=certified,
+                          cycle=kept_cycle), legs)
+
+
 def _first_state(descriptor, market, obs):
     """A closed market at the first observation, which the same round then opens."""
     if market.roll_seconds:
@@ -766,6 +798,7 @@ class Core:
     pending: PendingRound | None = None
     peer_seqs: dict = field(default_factory=dict)    # peer key -> (time, seq_no)
     cert_step: int = 0
+    cert_checkpoint: Checkpoint | None = None
 
     def dump(self):
         out = {"seq_no": self.seq_no, "step": self.step, "voted_step": self.voted_step,
@@ -778,6 +811,8 @@ class Core:
             out["peer_seqs"] = {k.hex(): list(v) for k, v in self.peer_seqs.items()}
         if self.cert_step:
             out["cert_step"] = self.cert_step
+        if self.cert_checkpoint is not None:
+            out["cert_checkpoint"] = self.cert_checkpoint.message().hex()
         return out
 
     @classmethod
@@ -788,6 +823,10 @@ class Core:
         check_int("voted_step", voted_step, 0, d["step"])
         cert_step = d.get("cert_step", 0)
         check_int("cert_step", cert_step, 0, 2**32 - 1)
+        cert_cp_hex = d.get("cert_checkpoint")
+        cert_cp = None if cert_cp_hex is None else Checkpoint.decode(_unhex(cert_cp_hex))
+        if cert_cp is not None and cert_cp.step != cert_step:
+            raise ValueError("certified checkpoint disagrees with cert_step")
         pending_raw = d.get("pending")
         pending = None if pending_raw is None else PendingRound.load(pending_raw)
         if pending is not None and (voted_step == d["step"]
@@ -805,7 +844,7 @@ class Core:
         return cls(SavedPool.load(d["pool"]), d["seq_no"], d["step"],
                    {int(mid): Priced.load(p) for mid, p in d["markets"].items()},
                    {_unhex(frm): [_unhex(to) for to in tos] for frm, tos in d["moves"].items()},
-                   d["events"], voted_step, pending, peer_seqs, cert_step)
+                   d["events"], voted_step, pending, peer_seqs, cert_step, cert_cp)
 
 
 # ---------------------------------------------------------------- the signer
@@ -910,6 +949,8 @@ class PerpSigner:
         self._stale = True                           # `core` may not be what the disk has
         self.errors = {}
         self._said = {}
+        self._peer_pool = None
+        self._peer_inflight = {}
         self._reset_peer_cache()
 
     def _reset_peer_cache(self):
@@ -917,9 +958,18 @@ class PerpSigner:
         self._equivocators = set()
         self._cache_step = 0
         self._verified_roots = {}
+        self._prior_roots = {}
+        self._step_roots = {}
         self._verified_openings = {}
         self._verified_proposals = {}
+        self._proposal_msgs = {}
         self._verified_votes = {}
+        self._vote_msgs = {}
+        self._bad_roots = {}
+        self._bad_proposals = {}
+        self._bad_votes = {}
+        self._verified_certs = {}
+        self._bad_certs = {}
 
     def __repr__(self):
         return f"PerpSigner({self.key.hex()})"
@@ -990,6 +1040,15 @@ class PerpSigner:
         if (len(rounds) > 1 or core.events < last.events or core.voted_step < last.voted_step
                 or core.cert_step < last.cert_step):
             raise ValueError("it is not one tick later")
+        if (core.cert_checkpoint is not None
+                and ((core.cert_checkpoint.chain_id, core.cert_checkpoint.committee_hash,
+                      core.cert_checkpoint.epoch)
+                     != (self.chain_id, committee_digest(self.committee), self.epoch)
+                     or tuple(a.market_id for a in core.cert_checkpoint.anchors) != MARKET_IDS)):
+            raise ValueError("its certified checkpoint belongs to another context")
+        if (last.cert_checkpoint is not None and core.cert_step == last.cert_step
+                and core.cert_checkpoint != last.cert_checkpoint):
+            raise ValueError("its certified checkpoint changed without advancing cert_step")
         if not rounds:
             if (core.seq_no, core.step, core.voted_step) != (last.seq_no, last.step, last.voted_step):
                 raise ValueError("it moves the minute without signing one")
@@ -1032,6 +1091,10 @@ class PerpSigner:
                 raise ValueError("its signed round is not the one its state describes")
 
     def close(self):
+        if self._peer_pool is not None:
+            self._peer_pool.shutdown(wait=False, cancel_futures=True)
+            self._peer_pool = None
+        self._peer_inflight.clear()
         self.journal.close()
         while self._locks:
             os.close(self._locks.pop())
@@ -1164,9 +1227,9 @@ class PerpSigner:
             raise RoundRefused(f"the snapshot's minute {step} is ahead of this clock")
         return step, markets
 
-    def _certificate(self, step, errors):
-        """Newest valid certificate at or before `step - 60`, or None to hold."""
-        if not self.certs:
+    def _certificate(self, step, errors, *, min_step=MIN_TIME):
+        """Newest valid certificate in `[min_step, step - 60]`, or None to hold."""
+        if not self.certs or min_step > step - 60:
             return None
         try:
             rows = W.fetch(self.certs, self.timeout, max_bytes=CERTS_TAIL_BYTES)
@@ -1175,25 +1238,47 @@ class PerpSigner:
         except Exception as e:                       # noqa: BLE001 - a bad certificate means hold
             errors["certs"] = f"{type(e).__name__}: {e}"
             return None
+        floor = max(MIN_TIME, min_step)
         candidates = sorted(
             (d for d in reversed(rows)
-             if type(d.get("step")) is int and MIN_TIME <= d["step"] <= step - 60
+             if type(d.get("step")) is int and floor <= d["step"] <= step - 60
              and d["step"] % 60 == 0),
             key=lambda d: d["step"],
             reverse=True,
         )
         bad = None
         for d in candidates:
+            raw_hex = d.get("cert")
+            cache_key = (d["step"], raw_hex) if isinstance(raw_hex, str) else None
+            if cache_key is not None:
+                cached = self._verified_certs.get(cache_key)
+                if cached is not None:
+                    if bad is not None:
+                        errors["certs"] = bad
+                    return cached
+                bad_err = self._bad_certs.get(cache_key)
+                if bad_err is not None:
+                    if bad is None:
+                        bad = bad_err
+                    continue
             try:
-                cert = QuorumStepCert.decode(_unhex(d.get("cert")))
+                cert = QuorumStepCert.decode(_unhex(raw_hex))
                 if cert.verify(self.committee, chain_id=self.chain_id, epoch=self.epoch,
                                step=d["step"], market_ids=MARKET_IDS):
+                    if cache_key is not None:
+                        if len(self._verified_certs) >= 32:
+                            self._verified_certs.pop(next(iter(self._verified_certs)))
+                        self._verified_certs[cache_key] = cert
                     if bad is not None:
                         errors["certs"] = bad
                     return cert
+                err_msg = "ValueError: invalid quorum step certificate"
             except Exception as e:                   # noqa: BLE001
-                if bad is None:
-                    bad = f"{type(e).__name__}: {e}"
+                err_msg = f"{type(e).__name__}: {e}"
+            if cache_key is not None:
+                _remember_bad(self._bad_certs, cache_key, err_msg)
+            if bad is None:
+                bad = err_msg
         if bad is not None:
             errors["certs"] = bad
         return None
@@ -1201,48 +1286,98 @@ class PerpSigner:
     def _read_peer_records(self, errors):
         if not self.peers:
             return []
+        unique_peers = []
+        seen_keys = set()
+        for peer in self.peers:
+            pkey = _peer_key(peer)
+            if pkey not in seen_keys:
+                seen_keys.add(pkey)
+                unique_peers.append((peer, pkey))
+        if self._peer_pool is None:
+            self._peer_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(unique_peers), thread_name_prefix="perp-peer")
         deadline = time.monotonic() + self.timeout
+        timeout = self.timeout
 
-        def read_one(peer):
+        def read_file_peer(peer, pkey):
+            with _peer_reading_lock:
+                if pkey in _peer_reading:
+                    raise TimeoutError(f"{peer} previous read still blocked")
+                _peer_reading.add(pkey)
+            try:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"{peer} exceeded {timeout:g}s")
+                fd = os.open(peer, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise ValueError(f"{peer} is not a regular file")
+                finally:
+                    os.close(fd)
+                return W.fetch(peer, rem, max_bytes=PEERS_TAIL_BYTES)
+            finally:
+                with _peer_reading_lock:
+                    _peer_reading.discard(pkey)
+
+        def read_url_peer(peer):
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise TimeoutError(f"{peer} exceeded {self.timeout:g}s")
-            if not peer.startswith(("http://", "https://")):
-                if not stat.S_ISREG(os.stat(peer).st_mode):
-                    raise ValueError(f"{peer} is not a regular file")
+                raise TimeoutError(f"{peer} exceeded {timeout:g}s")
             return W.fetch(peer, rem, max_bytes=PEERS_TAIL_BYTES)
 
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(self.peers))
-        futures = [(peer, pool.submit(read_one, peer)) for peer in self.peers]
-        concurrent.futures.wait([fut for _, fut in futures],
-                                timeout=max(0.0, deadline - time.monotonic()))
+        active = []
+        for peer, pkey in unique_peers:
+            prior = self._peer_inflight.get(pkey)
+            if prior is not None:
+                if not prior.done():
+                    errors[f"peer {peer}"] = f"TimeoutError: {peer} previous read still blocked"
+                    continue
+                self._peer_inflight.pop(pkey, None)
+            is_url = peer.startswith(("http://", "https://"))
+            if not is_url:
+                with _peer_reading_lock:
+                    if pkey in _peer_reading:
+                        errors[f"peer {peer}"] = f"TimeoutError: {peer} previous read still blocked"
+                        continue
+            fut = self._peer_pool.submit(read_url_peer if is_url else read_file_peer,
+                                         *([peer] if is_url else [peer, pkey]))
+            self._peer_inflight[pkey] = fut
+            active.append((peer, pkey, fut))
+        if active:
+            concurrent.futures.wait([fut for _, _, fut in active],
+                                    timeout=max(0.0, deadline - time.monotonic()))
         found = []
-        any_pending = False
-        for peer, fut in futures:
+        for peer, pkey, fut in active:
             if not fut.done():
-                any_pending = True
                 fut.cancel()
                 errors[f"peer {peer}"] = f"TimeoutError: {peer} exceeded {self.timeout:g}s"
                 continue
+            self._peer_inflight.pop(pkey, None)
             try:
                 found.extend(fut.result())
             except FileNotFoundError:
                 continue
             except Exception as e:                   # noqa: BLE001 - peer failure is isolated
                 errors[f"peer {peer}"] = f"{type(e).__name__}: {e}"
-        pool.shutdown(wait=not any_pending, cancel_futures=True)
         return found
 
     def _advance_peer_cache(self, step):
         if step <= self._cache_step:
             return
-        cutoff = max(0, step - 120)
-        self._detector.forget_before(cutoff)
-        self._verified_roots = {k: att for k, att in self._verified_roots.items()
-                                if att.time >= cutoff}
+        self._detector.forget_before(step, max_time=step)
+        self._equivocators.clear()
+        self._verified_roots = {
+            raw: att for raw, att in self._prior_roots.values() if att.time <= step
+        }
+        self._step_roots.clear()
         self._verified_openings.clear()
         self._verified_proposals.clear()
+        self._proposal_msgs.clear()
         self._verified_votes.clear()
+        self._vote_msgs.clear()
+        self._bad_roots.clear()
+        self._bad_proposals.clear()
+        self._bad_votes.clear()
         self._cache_step = step
 
     def _choose_proposal(self, core, step, now, errors, *, own, cert_cp, unusable, dividend_opens,
@@ -1256,30 +1391,41 @@ class PerpSigner:
             elapsed = max(0, now - origin)
             max_rank = min(COMMITTEE_SIZE - 1, int(elapsed // self.leader_timeout))
         prior_seq = {k: seq for k, (t, seq) in core.peer_seqs.items() if t < step}
-        seen_roots = {k: [(t, seq)] for k, (t, seq) in core.peer_seqs.items()}
+        for raw, att in list(self._prior_roots.values()):
+            if att.time < step:
+                prior_seq[att.key] = max(prior_seq.get(att.key, -1), att.seq_no)
         roots_at_step = {}
         proposals_at_step = {}
         votes_at_step = {}
+        prior_root_candidates = {}
         committee_hash = committee_digest(self.committee)
         committee_set = frozenset(self.committee)
         own_prop, own_att, own_openings = own
         if (own_prop.checkpoint.epoch == self.epoch
                 and own_prop.checkpoint.committee_hash == committee_hash):
-            ev_r = self._detector.observe_root(own_att)
-            if ev_r is not None:
-                self._equivocators.add(ev_r.key)
-            self._verified_roots[own_att.message(), own_att.signature] = own_att
+            own_root_raw = (own_att.message(), own_att.signature)
+            if own_root_raw not in self._verified_roots:
+                ev_r = self._detector.observe_root(own_att)
+                if ev_r is not None:
+                    self._equivocators.add(ev_r.key)
+                self._verified_roots[own_root_raw] = own_att
+            own_step_msgs = self._step_roots.setdefault(self.key, set())
+            own_step_msgs.add((own_att.message(), own_att.seq_no))
+            if len(own_step_msgs) > 1:
+                self._equivocators.add(self.key)
             self._verified_openings[step, own_att.markets_root] = own_openings
-            ev_p = self._detector.observe_proposal(own_prop)
-            if ev_p is not None:
-                self._equivocators.add(ev_p.key)
-            self._verified_proposals[own_prop.message(), own_prop.signature] = own_prop
+            own_prop_raw = (own_prop.message(), own_prop.signature)
+            if own_prop_raw not in self._verified_proposals:
+                ev_p = self._detector.observe_proposal(own_prop)
+                if ev_p is not None:
+                    self._equivocators.add(ev_p.key)
+                self._verified_proposals[own_prop_raw] = own_prop
+            own_prop_msgs = self._proposal_msgs.setdefault(self.key, set())
+            own_prop_msgs.add(own_prop.message())
+            if len(own_prop_msgs) > 1:
+                self._equivocators.add(self.key)
             roots_at_step[self.key] = (own_att, own_openings)
             proposals_at_step[self.key] = own_prop
-            seen_roots.setdefault(self.key, []).append((own_att.time, own_att.seq_no))
-        bad_root_raw = set()
-        bad_prop_raw = set()
-        bad_vote_raw = set()
         for d in self._read_peer_records(errors):
             if "message" in d:
                 att = None
@@ -1287,25 +1433,41 @@ class PerpSigner:
                     raw_pair = (_unhex(d.get("message")), _unhex(d.get("signature")))
                 except (ValueError, TypeError):
                     raw_pair = None
-                if raw_pair is not None and raw_pair not in bad_root_raw:
+                if raw_pair is not None and raw_pair not in self._bad_roots:
                     att = self._verified_roots.get(raw_pair)
                     if att is None:
                         try:
                             cand = AttestationV3.decode(*raw_pair)
-                            prev_t = core.peer_seqs.get(cand.key, (0, -1))[0]
-                            if (cand.key in committee_set
-                                    and not (cand.time < step - 60 and prev_t and cand.time < prev_t)):
-                                ev = self._detector.observe_root(cand)
-                                if ev is not None:
-                                    self._equivocators.add(ev.key)
-                                self._verified_roots[raw_pair] = cand
-                                att = cand
-                            else:
-                                bad_root_raw.add(raw_pair)
                         except (ValueError, TypeError):
-                            bad_root_raw.add(raw_pair)
+                            _remember_bad(self._bad_roots, raw_pair)
+                            cand = None
+                        if cand is not None:
+                            if cand.key not in committee_set:
+                                _remember_bad(self._bad_roots, raw_pair)
+                            elif cand.time > step:
+                                pass
+                            elif cand.time == step:
+                                step_msgs = self._step_roots.setdefault(cand.key, set())
+                                if (cand.message(), cand.seq_no) in step_msgs:
+                                    pass
+                                elif len(step_msgs) < MAX_ROOTS_PER_KEY_STEP:
+                                    try:
+                                        ev = self._detector.observe_root(cand)
+                                    except (ValueError, TypeError):
+                                        _remember_bad(self._bad_roots, raw_pair)
+                                    else:
+                                        step_msgs.add((cand.message(), cand.seq_no))
+                                        if ev is not None or len(step_msgs) > 1:
+                                            self._equivocators.add(cand.key)
+                                        self._verified_roots[raw_pair] = cand
+                                        att = cand
+                            else:
+                                prev_t = core.peer_seqs.get(cand.key, (0, -1))[0]
+                                if not (cand.time < step - 60 and prev_t and cand.time < prev_t):
+                                    if cand.seq_no > prior_seq.get(cand.key, -1):
+                                        prior_root_candidates.setdefault(cand.key, []).append(
+                                            (cand.seq_no, raw_pair, cand))
                 if att is not None:
-                    seen_roots.setdefault(att.key, []).append((att.time, att.seq_no))
                     if att.time < step:
                         prior_seq[att.key] = max(prior_seq.get(att.key, -1), att.seq_no)
                     elif att.time == step and att.key not in roots_at_step:
@@ -1329,22 +1491,36 @@ class PerpSigner:
                     raw_prop = (_unhex(d.get("proposal")), _unhex(d.get("proposal_signature")))
                 except (ValueError, TypeError):
                     raw_prop = None
-                if raw_prop is not None and raw_prop not in bad_prop_raw:
+                if raw_prop is not None and raw_prop not in self._bad_proposals:
                     prop = self._verified_proposals.get(raw_prop)
                     if prop is None:
                         try:
                             cand_prop = CheckpointProposal.decode(*raw_prop)
-                            if (cand_prop.proposer in committee_set
-                                    and cand_prop.checkpoint.step == step):
-                                ev = self._detector.observe_proposal(cand_prop)
-                                if ev is not None:
-                                    self._equivocators.add(ev.key)
-                                self._verified_proposals[raw_prop] = cand_prop
-                                prop = cand_prop
-                            else:
-                                bad_prop_raw.add(raw_prop)
                         except (ValueError, TypeError):
-                            bad_prop_raw.add(raw_prop)
+                            _remember_bad(self._bad_proposals, raw_prop)
+                            cand_prop = None
+                        if cand_prop is not None:
+                            cp_p = cand_prop.checkpoint
+                            if (cand_prop.proposer not in committee_set
+                                    or cp_p.step < step
+                                    or (cp_p.chain_id, cp_p.committee_hash)
+                                    != (self.chain_id, committee_hash)):
+                                _remember_bad(self._bad_proposals, raw_prop)
+                            elif cp_p.step == step:
+                                seen_p = self._proposal_msgs.setdefault(cand_prop.proposer, set())
+                                if cand_prop.message() in seen_p:
+                                    pass
+                                elif len(seen_p) < MAX_RECORDS_PER_KEY_STEP:
+                                    try:
+                                        ev = self._detector.observe_proposal(cand_prop)
+                                    except (ValueError, TypeError):
+                                        _remember_bad(self._bad_proposals, raw_prop)
+                                    else:
+                                        seen_p.add(cand_prop.message())
+                                        if ev is not None or len(seen_p) > 1:
+                                            self._equivocators.add(cand_prop.proposer)
+                                        self._verified_proposals[raw_prop] = cand_prop
+                                        prop = cand_prop
                 if prop is not None and (
                         (prop.checkpoint.chain_id, prop.checkpoint.committee_hash,
                          prop.checkpoint.epoch, prop.checkpoint.step)
@@ -1357,32 +1533,55 @@ class PerpSigner:
                                 _unhex(d.get("vote")))
                 except (ValueError, TypeError):
                     raw_vote = None
-                if raw_vote is not None and raw_vote not in bad_vote_raw:
+                if raw_vote is not None and raw_vote not in self._bad_votes:
                     cached_vote = self._verified_votes.get(raw_vote)
                     if cached_vote is None:
                         try:
                             cand_cp = Checkpoint.decode(raw_vote[0])
                             cand_vote = (raw_vote[1], raw_vote[2])
-                            if cand_vote[0] in committee_set and cand_cp.step == step:
-                                ev = self._detector.observe_vote(cand_cp, cand_vote)
-                                if ev is not None:
-                                    self._equivocators.add(ev.key)
-                                cached_vote = (cand_cp, cand_vote)
-                                self._verified_votes[raw_vote] = cached_vote
-                            else:
-                                bad_vote_raw.add(raw_vote)
                         except (ValueError, TypeError):
-                            bad_vote_raw.add(raw_vote)
+                            _remember_bad(self._bad_votes, raw_vote)
+                            cand_cp = cand_vote = None
+                        if cand_cp is not None:
+                            if (cand_vote[0] not in committee_set
+                                    or cand_cp.step < step
+                                    or (cand_cp.chain_id, cand_cp.committee_hash)
+                                    != (self.chain_id, committee_hash)):
+                                _remember_bad(self._bad_votes, raw_vote)
+                            elif cand_cp.step == step:
+                                seen_v = self._vote_msgs.setdefault(cand_vote[0], set())
+                                if raw_vote[0] in seen_v:
+                                    pass
+                                elif len(seen_v) < MAX_RECORDS_PER_KEY_STEP:
+                                    try:
+                                        ev = self._detector.observe_vote(cand_cp, cand_vote)
+                                    except (ValueError, TypeError):
+                                        _remember_bad(self._bad_votes, raw_vote)
+                                    else:
+                                        seen_v.add(raw_vote[0])
+                                        if ev is not None or len(seen_v) > 1:
+                                            self._equivocators.add(cand_vote[0])
+                                        cached_vote = (cand_cp, cand_vote)
+                                        self._verified_votes[raw_vote] = cached_vote
                 if cached_vote is not None:
                     cp, vote = cached_vote
                     if ((cp.chain_id, cp.committee_hash, cp.epoch, cp.step)
                             == (self.chain_id, committee_hash, self.epoch, step)):
                         votes_at_step.setdefault(vote[0], (cp, vote))
+        for key, cands in prior_root_candidates.items():
+            for seq_no, raw_pair, cand in sorted(cands, key=lambda item: item[0], reverse=True):
+                if seq_no <= prior_seq.get(key, -1) or raw_pair in self._bad_roots:
+                    continue
+                if cand.verify(key):
+                    old_prior = self._prior_roots.get(key)
+                    if old_prior is not None:
+                        self._verified_roots.pop(old_prior[0], None)
+                    self._prior_roots[key] = (raw_pair, cand)
+                    self._verified_roots[raw_pair] = cand
+                    prior_seq[key] = seq_no
+                    break
+                _remember_bad(self._bad_roots, raw_pair)
         equivocators = set(self._equivocators)
-        for key, pairs in seen_roots.items():
-            ordered = sorted(set(pairs))
-            if any(t1 == t2 or s1 >= s2 for (t1, s1), (t2, s2) in zip(ordered, ordered[1:])):
-                equivocators.add(key)
         coordinator = QuorumCoordinator(self.committee, self.descriptors, chain_id=self.chain_id,
                                         epoch=self.epoch)
         coordinator.begin_step(step)
@@ -1390,7 +1589,7 @@ class PerpSigner:
         for voter_key, (cp, vote) in votes_at_step.items():
             if voter_key not in equivocators:
                 with contextlib.suppress(ValueError):
-                    coordinator.submit_vote(cp, vote)
+                    coordinator.submit_vote(cp, vote, _authenticated=True)
                     vote_tally[cp] = vote_tally.get(cp, 0) + 1
         local_leaves = {mid: core.markets[mid].state.leaf for mid in MARKET_IDS}
         if local_anchors is None:
@@ -1426,6 +1625,7 @@ class PerpSigner:
                     max_funding_rate_e8=self.max_funding_rate_e8,
                     max_spread_bps=self.max_spread_bps,
                     unusable=unusable, dividend_opens=dividend_opens,
+                    _authenticated=True,
                 )
                 accepted_seqs[key] = (att.time, att.seq_no)
             except ValueError as e:
@@ -1488,28 +1688,40 @@ class PerpSigner:
         if self.max_age and now - core.step > self.max_age:
             return None, False
         pending_changed = False
-        refreshed = (None if (pending.cert_checkpoint is not None
-                              and pending.cert_checkpoint.step == core.step - 60)
-                     else self._certificate(core.step, errors))
+        if pending.published_at is None:
+            pending = replace(pending, published_at=now)
+            core.pending = pending
+            pending_changed = True
+        if (pending.cert_checkpoint is None and core.cert_checkpoint is not None
+                and core.cert_checkpoint.step <= core.step - 60):
+            pending = replace(pending, cert_checkpoint=core.cert_checkpoint)
+            core.pending = pending
+            pending_changed = True
+        min_cert_step = max(MIN_TIME, core.cert_step)
+        if pending.cert_checkpoint is not None:
+            min_cert_step = max(min_cert_step, pending.cert_checkpoint.step + 60)
+        refreshed = (None if min_cert_step > core.step - 60
+                     else self._certificate(core.step, errors, min_step=min_cert_step))
         if refreshed is not None:
             new_cp = refreshed.checkpoint
             old_cp = pending.cert_checkpoint
-            if old_cp is None or new_cp.step > old_cp.step:
+            if new_cp.step >= core.cert_step and (old_cp is None or new_cp.step > old_cp.step):
                 pending = replace(pending, cert_checkpoint=new_cp)
                 core.pending = pending
                 pending_changed = True
-                if new_cp.step > core.cert_step:
-                    core.cert_step = new_cp.step
-                    for a in new_cp.anchors:
-                        p = core.markets.get(a.market_id)
-                        if p is not None:
-                            core.markets[a.market_id] = replace(
-                                p, state=replace(p.state,
-                                                 certified=(a.i_fund, a.roll_seconds, a.cycle)))
-        own_leaves = [core.markets[mid].state.leaf for mid in MARKET_IDS]
-        own_tree = MarketTree(own_leaves)
-        own_openings = {leaf.market_id: (leaf, own_tree.proof(leaf.market_id))
-                        for leaf in own_leaves}
+                core.cert_step = new_cp.step
+                core.cert_checkpoint = new_cp
+                for a in new_cp.anchors:
+                    p = core.markets.get(a.market_id)
+                    if p is not None:
+                        core.markets[a.market_id] = _sync_certified_priced(p, a)
+        self._advance_peer_cache(core.step)
+        own_openings = self._verified_openings.get((core.step, pending.attestation.markets_root))
+        if own_openings is None:
+            own_leaves = [core.markets[mid].state.leaf for mid in MARKET_IDS]
+            own_tree = MarketTree(own_leaves)
+            own_openings = {leaf.market_id: (leaf, own_tree.proof(leaf.market_id))
+                            for leaf in own_leaves}
         local_anchors = self._refreshed_local_anchors(core, pending, pending.cert_checkpoint)
         chosen = self._choose_proposal(
             core, core.step, now, errors,
@@ -1534,9 +1746,12 @@ class PerpSigner:
         if found is None:
             return None
         step, observed = found
-        cert = self._certificate(step, errors)
+        cert = self._certificate(step, errors, min_step=max(MIN_TIME, core.cert_step))
         if cert is not None and cert.checkpoint.step < core.cert_step:
             cert = None
+        cert_cp = cert.checkpoint if cert is not None else core.cert_checkpoint
+        prev_by_id = (None if cert_cp is None
+                      else {a.market_id: a for a in cert_cp.anchors})
         quorum = dict(committee=self.committee, chain_id=self.chain_id, epoch=self.epoch,
                       market_ids=MARKET_IDS)
         unusable = []
@@ -1549,6 +1764,8 @@ class PerpSigner:
             priced, reason = advance_market(
                 prior, descriptor, obs, step,
                 cert=cert, quorum=quorum, flat_samples=self.source.flat_samples)
+            if cert is None and prev_by_id is not None and priced.state.leaf.flags != SESSION_OPEN:
+                priced = _sync_certified_priced(priced, prev_by_id[mid])
             core.markets[mid] = priced
             if reason is not None:
                 errors[market.symbol] = f"unusable observation: {reason}"
@@ -1567,8 +1784,9 @@ class PerpSigner:
                         roll_targets.append((mid, clamped, raw_cyc))
         if len(unusable) == len(CATALOG):
             raise RoundRefused("the snapshot has no usable observation of any market")
-        if cert is not None and cert.checkpoint.step > core.cert_step:
+        if cert is not None and cert.checkpoint.step >= core.cert_step:
             core.cert_step = cert.checkpoint.step
+            core.cert_checkpoint = cert.checkpoint
         coin = core.pool.reserve(now)
         core.seq_no += 1
         core.step = step
@@ -1586,9 +1804,8 @@ class PerpSigner:
             return compact_json(round_record(attestation, leaves, checkpoint, vote, coin))
         proposal = CheckpointProposal(self.key, tree.root, core.seq_no,
                                       checkpoint).sign(self._secret, os.urandom(32))
-        cert_cp = None if cert is None else cert.checkpoint
         core.pending = PendingRound(attestation, proposal, cert_cp, tuple(unusable),
-                                    tuple(dividend_opens), published_at=now,
+                                    tuple(dividend_opens), published_at=None,
                                     roll_targets=tuple(roll_targets))
         return compact_json(proposal_record(attestation, leaves, proposal, coin))
 
@@ -1618,8 +1835,25 @@ class PerpSigner:
             errors["events"] = blocked               # a coin it names may be the one to sign
         else:
             lines["beacon"] = self._rotate(core, now)
-            if (self.peers is not None and core.pending is not None
-                    and core.voted_step < core.step):
+            has_pending = (self.peers is not None and core.pending is not None
+                           and core.voted_step < core.step)
+            tried_phase1 = False
+            p1_errors = {}
+            if has_pending and now + CLOCK_TOLERANCE >= core.step + 60:
+                tried_phase1 = True
+                trial_p1 = copy.deepcopy(core)
+                try:
+                    p1_line = self._phase1(trial_p1, now, p1_errors)
+                except (RoundRefused, PoolExhausted) as e:
+                    p1_errors["round"] = str(e)
+                    p1_line = None
+                if p1_line is not None:
+                    lines["rounds"].append(p1_line)
+                    core = trial_p1
+                    phase1_signed = True
+                    errors.update(p1_errors)
+                    has_pending = False
+            if has_pending:
                 trial = copy.deepcopy(core)
                 vote_errors = {}
                 vote_line, pending_changed = self._vote_pending(
@@ -1633,21 +1867,25 @@ class PerpSigner:
                     if pending_changed:
                         core = trial
                         changed = True
-                    trial2 = copy.deepcopy(core)
-                    try:
-                        p1_line = self._phase1(trial2, now, errors)
-                    except (RoundRefused, PoolExhausted) as e:
+                    if tried_phase1:
                         errors.update(vote_errors)
-                        errors["round"] = str(e)
-                        p1_line = None
-                    if p1_line is None:
-                        if "round" not in errors:
-                            errors.update(vote_errors)
+                        errors.update(p1_errors)
                     else:
-                        lines["rounds"].append(p1_line)
-                        core = trial2
-                        phase1_signed = True
-            else:
+                        trial2 = copy.deepcopy(core)
+                        try:
+                            p1_line = self._phase1(trial2, now, errors)
+                        except (RoundRefused, PoolExhausted) as e:
+                            errors.update(vote_errors)
+                            errors["round"] = str(e)
+                            p1_line = None
+                        if p1_line is None:
+                            if "round" not in errors:
+                                errors.update(vote_errors)
+                        else:
+                            lines["rounds"].append(p1_line)
+                            core = trial2
+                            phase1_signed = True
+            elif not phase1_signed:
                 trial = copy.deepcopy(core)
                 try:
                     p1_line = self._phase1(trial, now, errors)
@@ -1664,18 +1902,18 @@ class PerpSigner:
             self._mark()
             self.journal.flush()
         if phase1_signed and self.peers is not None and self.core.pending is not None:
-            now2 = int(self.clock())
+            published_at = int(self.clock())
             trial_v = copy.deepcopy(self.core)
-            vote_line, pending_changed = self._vote_pending(
-                trial_v, now2, errors, first_pass=True)
-            if vote_line is not None or pending_changed:
-                v_lines = {"rounds": [vote_line] if vote_line is not None else [], "beacon": []}
-                self.journal.commit({"bound": self._bound(), "core": trial_v.dump()}, v_lines)
-                self.core = trial_v
-                self._mark()
-                self.journal.flush()
-                if vote_line is not None:
-                    voted_now = True
+            trial_v.pending = replace(trial_v.pending, published_at=published_at)
+            vote_line, _ = self._vote_pending(
+                trial_v, published_at, errors, first_pass=True)
+            v_lines = {"rounds": [vote_line] if vote_line is not None else [], "beacon": []}
+            self.journal.commit({"bound": self._bound(), "core": trial_v.dump()}, v_lines)
+            self.core = trial_v
+            self._mark()
+            self.journal.flush()
+            if vote_line is not None:
+                voted_now = True
         self._report(errors)
         return 1 if (phase1_signed or voted_now) else 0
 

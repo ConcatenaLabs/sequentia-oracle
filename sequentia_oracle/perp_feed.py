@@ -235,9 +235,10 @@ class MarketState:
                     raise ValueError("invalid contract cycle transition")
                 kept_cycle = anchor.cycle
             elif held_anchor is not None:
-                handoff_held = (self.cycle == held_anchor.cycle + 1
+                handoff_held = ((self.cycle == held_anchor.cycle + 1
+                                 or cycle == held_anchor.cycle + 1)
                                 and held_anchor.roll_seconds == ROLL_SECONDS)
-                expected_cycle = self.cycle if handoff_held else held_anchor.cycle
+                expected_cycle = held_anchor.cycle + 1 if handoff_held else held_anchor.cycle
                 if cycle is not None and cycle != expected_cycle:
                     raise ValueError("invalid contract cycle transition")
                 kept_cycle = expected_cycle
@@ -267,8 +268,8 @@ class MarketState:
                 delta_roll = roll_delta(anchor, seconds, cycle=next_cycle)
             elif next_cycle == held_cycle:
                 seconds = held_seconds
-            elif (next_cycle == self.cycle == held_cycle + 1
-                  and held_seconds == ROLL_SECONDS):
+            elif (next_cycle == held_cycle + 1 and held_seconds == ROLL_SECONDS
+                  and (held_anchor is not None or next_cycle == self.cycle)):
                 seconds = 0
             else:
                 raise ValueError("invalid contract cycle transition without certificate")

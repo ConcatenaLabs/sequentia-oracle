@@ -411,6 +411,28 @@ class Certificates(unittest.TestCase):
         self.assertRaises(ValueError, mid_state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
                           cycle=1, samples=samples(step, 72 * F.E8))
 
+        # Held older certificate (< step - 60) with completed roll (432,000, cycle=0) permits
+        # handoff to (0, cycle=1) without local self.cycle having already advanced to 1.
+        lagged_state = F.MarketState(DESCRIPTORS[22].leaf(72 * F.E8, 72 * F.E8, 0, 3),
+                                     roll_seconds=431_940, certified=(0, 431_940, 0), cycle=0)
+        held_handoff = lagged_state.advance(
+            STEP + 120, 1, futures=(72 * F.E8, 74 * F.E8), open_seconds=60, cycle=1,
+            samples=samples(STEP + 120, 72 * F.E8),
+            cert=cert, committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(22,),
+        )
+        self.assertEqual((held_handoff.cycle, held_handoff.roll_seconds), (1, 0))
+        self.assertEqual(held_handoff.leaf.i_fund, 0)
+        self.assertEqual(held_handoff.certified, (0, 432_000, 0))
+        # Incomplete older certificate (431,940, cycle=0) still refuses handoff to cycle=1.
+        cp_mid = Q.Checkpoint(self.chain_id, self.committee_hash, 7, STEP, (anchor_mid,))
+        cert_mid = Q.QuorumStepCert(cp_mid, tuple(cp_mid.sign(s) for s in SECRETS[:5]))
+        self.assertRaises(
+            ValueError, lagged_state.advance, STEP + 120, 1,
+            futures=(72 * F.E8, 74 * F.E8), open_seconds=0, cycle=1,
+            samples=samples(STEP + 120, 72 * F.E8),
+            cert=cert_mid, committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(22,),
+        )
+
     def test_roll_vectors_across_all_subsets(self):
         expected = [(7270990000, 7272000000), (6996500000, 6996509995),
                     (7300800481, 7300800532)]

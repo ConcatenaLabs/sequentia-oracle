@@ -1398,8 +1398,8 @@ class SharedProposals(Offline):
         return records(os.path.join(self.base, "out", f"perp-{name}.log"))
 
     def peer_signer(self, index, source, **changes):
-        return self.signer(index, source=source, peers=self.peer_paths(),
-                           leader_timeout=15, max_deviation_bps=100, **changes)
+        defaults = {"peers": self.peer_paths(), "leader_timeout": 15, "max_deviation_bps": 100}
+        return self.signer(index, source=source, **(defaults | changes))
 
     def test_five_of_seven_with_differing_live_feeds_converge_across_minutes(self):
         spreads = {1: -30, 2: -15, 3: 0, 4: 12, 5: 28, 6: -7, 7: 19}
@@ -2005,6 +2005,532 @@ class SharedProposals(Offline):
                 self.assertEqual((s.core.voted_step, s.errors), (step, {}))
                 s.close()
             self.assertEqual(w.round()["certs"], 1)
+
+    def test_contract_cycle_handoff_4_3_split_recovers_with_five_of_seven(self):
+        # 4-3 split right across a futures roll handoff minute, recovering with 5-of-7 online.
+        w = self.watcher()
+        missing_certs = os.path.join(self.base, "missing-certs.log")
+        roll_plan = {
+            T0: (C.ROLL_SECONDS, 0, 100),
+            T0 + 60: (0, 1, 102),
+            T0 + 120: (60, 1, 103),
+            T0 + 180: (120, 1, 104),
+        }
+        sources = {
+            i: LiveSource(
+                self.clock,
+                lambda step, i=i: live_markets(
+                    roll_plan[step][2],
+                    spread_bps=(i - 4) * 4,
+                    open_seconds=roll_plan[step][0],
+                    cycle=roll_plan[step][1],
+                ),
+            )
+            for i in range(1, 8)
+        }
+
+        def make_signer(index, **extra):
+            cfg_beacon = signer_config(self.base, index)["beacon"] | {"tau_rot": 3600}
+            return self.peer_signer(index, sources[index], beacon=cfg_beacon, **extra)
+
+        # Minute 1 (T0): all 7 signers certify completed prior roll (432,000, cycle=0).
+        self.clock.now = T0
+        for i in range(1, 8):
+            s = make_signer(i)
+            s.tick()
+            s.close()
+        self.clock.now = T0 + 15
+        for i in range(1, 8):
+            s = make_signer(i)
+            s.tick()
+            self.assertEqual(s.core.voted_step, T0)
+            s.close()
+        self.assertEqual(w.round()["certs"], 1)
+        cert0 = Q.QuorumStepCert.decode(bytes.fromhex(self.out("certs")[-1]["cert"]))
+        self.assertEqual((cert0.checkpoint.anchors[22].roll_seconds,
+                          cert0.checkpoint.anchors[22].cycle), (C.ROLL_SECONDS, 0))
+
+        # Minute 2 (T0 + 60, handoff minute): signers 1..4 see cert(T0) and advance cycle=1,
+        # while signers 5..7 miss cert(T0) and stay at cycle=0 -> 4-3 split, 0 certs formed.
+        self.clock.now = T0 + 60
+        for i in range(1, 8):
+            extra = {"certs": missing_certs} if i >= 5 else {}
+            s = make_signer(i, **extra)
+            s.tick()
+            s.close()
+        self.clock.now = T0 + 60 + 45
+        for i in range(1, 8):
+            extra = {"certs": missing_certs} if i >= 5 else {}
+            s = make_signer(i, **extra)
+            s.tick()
+            if i <= 4:
+                self.assertEqual(s.core.markets[22].state.cycle, 1)
+            else:
+                self.assertEqual(s.core.markets[22].state.cycle, 0)
+            s.close()
+        self.assertEqual(w.round()["certs"], 0)
+
+        # Minute 3 (T0 + 120): 2 of the cycle-1 group (signers 1, 2) go offline, leaving 5-of-7
+        # online = {3, 4} (local cycle=1) + {5, 6, 7} (local cycle=0). All 5 read cert(T0),
+        # transition to held (0, cycle=1), converge, and certify T0 + 120!
+        online = (3, 4, 5, 6, 7)
+        self.clock.now = T0 + 120
+        for i in online:
+            s = make_signer(i)
+            s.tick()
+            self.assertEqual((s.core.markets[22].state.cycle,
+                              s.core.markets[22].state.roll_seconds), (1, 0))
+            s.close()
+        self.clock.now = T0 + 120 + 45
+        for i in online:
+            s = make_signer(i)
+            s.tick()
+            self.assertEqual((s.core.voted_step, s.errors), (T0 + 120, {}))
+            s.close()
+        self.assertEqual(w.round()["certs"], 1)
+        cert2 = Q.QuorumStepCert.decode(bytes.fromhex(self.out("certs")[-1]["cert"]))
+        self.assertEqual((cert2.checkpoint.step,
+                          cert2.checkpoint.anchors[22].roll_seconds,
+                          cert2.checkpoint.anchors[22].cycle), (T0 + 120, 0, 1))
+
+        # Minute 4 (T0 + 180): cert(T0 + 120) == step - 60 resumes normal roll progress (120, cycle=1).
+        self.clock.now = T0 + 180
+        for i in online:
+            s = make_signer(i)
+            s.tick()
+            s.close()
+        self.clock.now = T0 + 180 + 45
+        for i in online:
+            s = make_signer(i)
+            s.tick()
+            self.assertEqual(s.core.voted_step, T0 + 180)
+            s.close()
+        self.assertEqual(w.round()["certs"], 1)
+        cert3 = Q.QuorumStepCert.decode(bytes.fromhex(self.out("certs")[-1]["cert"]))
+        self.assertEqual((cert3.checkpoint.anchors[22].roll_seconds,
+                          cert3.checkpoint.anchors[22].cycle), (120, 1))
+
+    def test_future_dated_roots_are_dropped_and_per_key_cache_is_bounded(self):
+        l0 = Q.slot_leader(T0, 0, epoch=7)
+        follower = Q.slot_leader(T0, 1, epoch=7)
+        byz = Q.slot_leader(T0, 6, epoch=7)
+        os.makedirs(os.path.join(self.base, str(byz)), exist_ok=True)
+        # Inject future-dated signed roots and 12 conflicting roots at T0 from `byz`.
+        future_lines = []
+        for idx, fut_time in enumerate((T0 + 60, T0 + 3600, 2**32 - 1), start=100):
+            att = P.AttestationV3(KEYS[byz - 1], fut_time, bytes([idx]) * 32, idx,
+                                  b"\xaa" * 32).sign(SECRETS[byz - 1])
+            future_lines.append({"message": att.message().hex(), "signature": att.signature.hex()})
+        flood_lines = []
+        for k in range(1, 13):
+            att = P.AttestationV3(KEYS[byz - 1], T0, bytes([k]) * 32, k,
+                                  b"\xbb" * 32).sign(SECRETS[byz - 1])
+            flood_lines.append({"message": att.message().hex(), "signature": att.signature.hex()})
+        append(log_path(self.base, byz), *future_lines, *flood_lines)
+
+        src = LiveSource(self.clock, lambda step: live_markets(100))
+        sf = self.peer_signer(follower, src)
+        self.assertEqual(sf.tick(), 1)
+        # Zero future-dated roots are admitted to _verified_roots or _detector.
+        self.assertTrue(all(att.time <= T0 for att in sf._verified_roots.values()))
+        self.assertTrue(all(v[0] <= T0 for v in sf._detector._messages.values()))
+        byz_cached = [att for att in sf._verified_roots.values() if att.key == KEYS[byz - 1]]
+        self.assertLessEqual(len(byz_cached), S.MAX_ROOTS_PER_KEY_STEP)
+        self.assertIn(KEYS[byz - 1], sf._equivocators)
+        sf.close()
+
+    def test_phase2_rejects_certificate_rollback_and_persists_closed_anchor_refresh(self):
+        # Part 1: core.cert_step = B (T0 + 60); stale cert A (T0) is rejected in Phase 1 and Phase 2.
+        w = self.watcher()
+        closed_flag = {"closed": False, "wti_f2": 102 * F.E8}
+
+        def feed_fn(step):
+            m = live_markets(100 + (step - T0) // 60)
+            if closed_flag["closed"]:
+                m["WTI-USD"] = {"open": False,
+                                "futures": [100 * F.E8, closed_flag["wti_f2"]],
+                                "open_seconds": 0, "cycle": 0}
+            else:
+                f1, f2 = 100 * F.E8, closed_flag["wti_f2"]
+                idx = F.futures_index(f1, f2, 0)
+                m["WTI-USD"] = {"open": True, "futures": [f1, f2], "open_seconds": 0,
+                                "cycle": 0, "premium_e8": 0, "samples": [idx] * 11}
+            return m
+
+        src = LiveSource(self.clock, feed_fn)
+
+        def make_s(index, **extra):
+            cfg_beacon = signer_config(self.base, index)["beacon"] | {"tau_rot": 3600}
+            return self.peer_signer(index, src, beacon=cfg_beacon, **extra)
+
+        for step in (T0, T0 + 60, T0 + 120):
+            self.clock.now = step
+            for i in range(1, 6):
+                s = make_s(i)
+                s.tick()
+                s.close()
+            self.clock.now = step + 30
+            for i in range(1, 6):
+                s = make_s(i)
+                s.tick()
+                s.close()
+            self.assertEqual(w.round()["certs"], 1)
+
+        all_certs = self.out("certs")
+        self.assertEqual([c["step"] for c in all_certs], [T0, T0 + 60, T0 + 120])
+        stale_certs_path = os.path.join(self.base, "stale-certs.log")
+        append(stale_certs_path, all_certs[0])  # only cert A (T0 < B = T0 + 60)
+
+        # At T0 + 180, target signer (one of 1..5) already persisted core.cert_step = T0 + 60
+        # during T0 + 120, and now reads stale_certs_path containing only cert A (T0).
+        self.clock.now = T0 + 180
+        target = next(i for i in range(1, 6) if i != Q.slot_leader(T0 + 180, 0, epoch=7))
+        st = make_s(target, certs=stale_certs_path)
+        self.assertEqual(st.core.cert_step, T0 + 60)
+        self.assertEqual(st.tick(), 1)
+        self.assertEqual(st.core.cert_step, T0 + 60)
+        self.assertEqual(st.core.pending.cert_checkpoint.step, T0 + 60)
+        # Even if legacy state had pending.cert_checkpoint = None with core.cert_step = T0 + 60,
+        # Phase 2 refuses rollback to stale cert A (T0).
+        legacy_trial = replace(st.core, cert_checkpoint=None,
+                               pending=replace(st.core.pending, cert_checkpoint=None))
+        st._vote_pending(legacy_trial, T0 + 180 + 5, {}, first_pass=False)
+        self.assertEqual(legacy_trial.cert_step, T0 + 60)
+        self.assertIsNone(legacy_trial.pending.cert_checkpoint)
+        st.close()
+
+        # Part 2: Closed-market Phase-2 refresh updates persisted Priced legs/anchor on disk.
+        base2 = os.path.join(self.base, "refresh_case")
+        os.makedirs(os.path.join(base2, "out"))
+        clock2 = Clock(T0)
+        w2 = W.PerpWatcher(watcher_config(base2), clock=clock2).open()
+        self.addCleanup(w2.close)
+        mode = {"closed": False, "f2": 102 * F.E8}
+
+        def feed2(step, *, f2_override=None):
+            m = live_markets(100)
+            f2 = mode["f2"] if f2_override is None else f2_override
+            if mode["closed"]:
+                m["WTI-USD"] = {"open": False, "futures": [100 * F.E8, f2],
+                                "open_seconds": 0, "cycle": 0}
+            else:
+                idx = F.futures_index(100 * F.E8, f2, 0)
+                m["WTI-USD"] = {"open": True, "futures": [100 * F.E8, f2], "open_seconds": 0,
+                                "cycle": 0, "premium_e8": 5_000,
+                                "samples": [F.mark_price(idx, 5_000)] * 11}
+            return m
+
+        peers2 = [log_path(base2, i) for i in range(1, 8)]
+        missing2 = os.path.join(base2, "no-certs.log")
+
+        def open_s2(i, *, f2_override=None, certs_override=None):
+            cfg_b = signer_config(base2, i)["beacon"] | {"tau_rot": 3600}
+            extra = {"beacon": cfg_b}
+            if certs_override is not None:
+                extra["certs"] = certs_override
+            s = S.PerpSigner(
+                signer_config(base2, i, peers=peers2, leader_timeout=15, **extra),
+                source=LiveSource(clock2, lambda step: feed2(step, f2_override=f2_override)),
+                clock=clock2,
+            ).open()
+            self.addCleanup(s.close)
+            return s
+
+        # T0: signers 1..5 certify WTI at (100, 102, premium=5000), while signer 6 (uncertified)
+        # signed (100, 102.10) without receiving cert(T0) yet.
+        for i in range(1, 6):
+            s = open_s2(i)
+            s.tick()
+            s.close()
+        s6 = open_s2(6, f2_override=10_210_000_000, certs_override=missing2)
+        s6.tick()
+        s6.close()
+        clock2.now = T0 + 15
+        for i in range(1, 6):
+            s = open_s2(i)
+            s.tick()
+            s.close()
+        self.assertEqual(w2.round()["certs"], 1)
+        cert_base = Q.QuorumStepCert.decode(
+            bytes.fromhex(records(os.path.join(base2, "out", "perp-certs.log"))[0]["cert"]))
+
+        # T0 + 60: WTI is closed. Signer 6 runs Phase 1 before seeing cert(T0), so its local
+        # closed legs start at (100, 102.10). Then Phase 2 sees cert(T0) and refreshes persisted state!
+        clock2.now = T0 + 60
+        mode["closed"] = True
+        s6 = open_s2(6, certs_override=missing2)
+        self.assertEqual(s6.tick(), 1)
+        self.assertEqual(s6.core.markets[22].legs, (100 * F.E8, 10_210_000_000))
+        s6.close()
+        for i in range(1, 6):
+            s = open_s2(i)
+            s.tick()
+            s.close()
+        clock2.now = T0 + 60 + 15
+        s6 = open_s2(6)
+        self.assertEqual(s6.tick(), 1)
+        self.assertEqual(s6.core.voted_step, T0 + 60)
+        self.assertEqual(s6.core.markets[22].legs, (100 * F.E8, 102 * F.E8))
+        self.assertEqual(s6.core.markets[22].anchor(), cert_base.checkpoint.anchors[22])
+        s6.close()
+        # Reload from disk and verify persisted state matches the certified anchor.
+        s6_reloaded = open_s2(6)
+        self.assertEqual(s6_reloaded.core.markets[22].legs, (100 * F.E8, 102 * F.E8))
+        self.assertEqual(s6_reloaded.core.markets[22].anchor(), cert_base.checkpoint.anchors[22])
+        s6_reloaded.close()
+
+    def test_bounded_peer_executor_guards_stalled_path_and_closes_cleanly(self):
+        l0 = Q.slot_leader(T0, 0, epoch=7)
+        follower = Q.slot_leader(T0, 2, epoch=7)
+        stalled_idx = Q.slot_leader(T0, 6, epoch=7)
+        stalled_path = log_path(self.base, stalled_idx)
+        os.makedirs(os.path.dirname(stalled_path), exist_ok=True)
+        Path(stalled_path).write_text("{}\n")
+
+        src = LiveSource(self.clock, lambda step: live_markets(100))
+        resume = threading.Event()
+        self.addCleanup(resume.set)
+        stalled_calls = []
+        real_fetch = S.W.fetch
+
+        def gated_fetch(source, timeout=20.0, max_bytes=8388608, tail=True):
+            if not source.startswith(("http://", "https://")) and (
+                    os.path.abspath(source) == os.path.abspath(stalled_path)):
+                stalled_calls.append(1)
+                resume.wait(30)
+            return real_fetch(source, timeout=timeout, max_bytes=max_bytes, tail=tail)
+
+        with mock.patch.object(S.W, "fetch", gated_fetch):
+            sf = self.signer(follower, source=src, peers=self.peer_paths(),
+                             timeout=0.1, leader_timeout=15)
+            self.assertEqual(sf.tick(), 1)
+            pool1 = sf._peer_pool
+            self.assertIsNotNone(pool1)
+            self.assertIn(f"peer {stalled_path}", sf.errors)
+            # Second and third ticks reuse the exact same executor and do not spawn another read
+            # on stalled_path while the first read is still blocked.
+            for offset in (2, 4):
+                self.clock.now = T0 + offset
+                self.assertEqual(sf.tick(), 0)
+                self.assertIs(sf._peer_pool, pool1)
+                self.assertEqual(len(stalled_calls), 1)
+                self.assertIn("previous read still blocked", sf.errors[f"peer {stalled_path}"])
+            # Healthy leader publishes; follower reads leader on the reused pool and votes cleanly!
+            sl = self.signer(l0, source=src, peers=self.peer_paths(),
+                             timeout=0.1, leader_timeout=15)
+            self.assertEqual(sl.tick(), 1)
+            sl.close()
+            self.clock.now = T0 + 6
+            self.assertEqual(sf.tick(), 1)
+            self.assertEqual(sf.core.voted_step, T0)
+            self.assertEqual(len(stalled_calls), 1)
+            # close() returns promptly without hanging on the stalled reader.
+            began_close = time.monotonic()
+            sf.close()
+            self.assertLess(time.monotonic() - began_close, 1.0)
+            resume.set()
+
+    def test_repeated_polls_do_not_reverify_valid_or_invalid_signatures(self):
+        l0 = Q.slot_leader(T0, 0, epoch=7)
+        l1 = Q.slot_leader(T0, 1, epoch=7)
+        follower = Q.slot_leader(T0, 2, epoch=7)
+        voter = Q.slot_leader(T0, 3, epoch=7)
+        cfg_b = lambda idx: signer_config(self.base, idx)["beacon"] | {"tau_rot": 3600}
+
+        # Rank-0 leader publishes a valid signed proposal that is 300 bps out of bounds,
+        # so follower must verify and reject l0 on poll 1 and stay pending across polls 2 and 3.
+        s0 = self.peer_signer(l0, LiveSource(self.clock, lambda step: live_markets(100, spread_bps=300)),
+                              beacon=cfg_b(l0))
+        self.assertEqual(s0.tick(), 1)
+        s0.close()
+        s1 = self.peer_signer(l1, LiveSource(self.clock, lambda step: live_markets(100)),
+                              beacon=cfg_b(l1))
+        self.assertEqual(s1.tick(), 1)
+        s1.close()
+
+        # Add 1 valid vote for l1 plus corrupt/invalid root, proposal, vote and cert signatures!
+        l1_prop = S.proposal_of(self.log(l1)[0])
+        valid_vote = l1_prop.checkpoint.sign(SECRETS[voter - 1])
+        bad_sig = "00" * 64
+        append(
+            log_path(self.base, l0),
+            S.vote_record(l1_prop.checkpoint, valid_vote),
+            dict(self.log(l0)[0], signature=bad_sig),
+            {"proposal": l1_prop.message().hex(), "proposal_signature": bad_sig},
+            {"format": 3, "kind": "vote", "key": KEYS[voter - 1].hex(), "time": T0,
+             "checkpoint": l1_prop.checkpoint.message().hex(), "vote": bad_sig},
+        )
+        bad_cert = Q.QuorumStepCert(
+            l1_prop.checkpoint,
+            tuple((KEYS[r], bytes(64)) for r in range(5)),
+        )
+        append(os.path.join(self.base, "out", "perp-certs.log"),
+               {"kind": "cert", "step": T0 - 60, "epoch": 7, "cert": bad_cert.encode().hex()})
+
+        sf = self.peer_signer(follower, LiveSource(self.clock, lambda step: live_markets(100)),
+                              beacon=cfg_b(follower))
+        self.assertEqual(sf.tick(), 1)
+        self.assertEqual(sf.core.voted_step, 0)
+        self.assertIn(f"signer {l0}", sf.errors.get("proposal", ""))
+
+        calls = []
+        real_verify = A.schnorr_verify
+        with mock.patch.object(A, "schnorr_verify",
+                               side_effect=lambda *args: (calls.append(1), real_verify(*args))[1]):
+            for dt in (4, 8):
+                self.clock.now = T0 + dt
+                self.assertEqual(sf.tick(), 0)
+                self.assertEqual(sf.core.voted_step, 0)
+        self.assertEqual(len(calls), 0)
+        sf.close()
+
+    def test_leader_timeout_origin_is_captured_after_phase1_flush(self):
+        l1 = Q.slot_leader(T0, 1, epoch=7)
+        cfg_b = signer_config(self.base, l1)["beacon"] | {"tau_rot": 3600}
+        s1 = self.peer_signer(l1, LiveSource(self.clock, lambda step: live_markets(100)),
+                              beacon=cfg_b, leader_timeout=15)
+        real_flush = s1.journal.flush
+        flushed = [False]
+
+        def slow_phase1_flush():
+            real_flush()
+            if not flushed[0] and records(log_path(self.base, l1)):
+                flushed[0] = True
+                self.clock.now = T0 + 9
+
+        with mock.patch.object(s1.journal, "flush", slow_phase1_flush):
+            self.assertEqual(s1.tick(), 1)
+        self.assertTrue(flushed[0])
+        self.assertEqual(s1.core.pending.published_at, T0 + 9)
+        self.assertEqual(s1.core.voted_step, 0)
+
+        # At T0 + 20 (20s after tick start, but only 11s < 15s after flush), rank 1 stays locked.
+        self.clock.now = T0 + 20
+        self.assertEqual((s1.tick(), s1.core.voted_step), (0, 0))
+        # At T0 + 24 (15s after Phase-1 flush), rank 1 unlocks and votes cleanly.
+        self.clock.now = T0 + 24
+        self.assertEqual((s1.tick(), s1.core.voted_step), (1, T0))
+        s1.close()
+
+    def test_unfinished_pending_round_does_not_block_new_minute_phase1_publish(self):
+        l2 = Q.slot_leader(T0, 2, epoch=7)
+        cfg_b = signer_config(self.base, l2)["beacon"] | {"tau_rot": 3600}
+        src = LiveSource(self.clock, lambda step: live_markets(100 + (step - T0) // 60))
+        s2 = self.peer_signer(l2, src, beacon=cfg_b, leader_timeout=60)
+        # Minute T0 publishes Phase 1 and remains pending (no other peers online).
+        self.assertEqual(s2.tick(), 1)
+        self.assertEqual((s2.core.step, s2.core.voted_step), (T0, 0))
+
+        # Advance to T0 + 60: Phase 1 for T0 + 60 must flush BEFORE any peer read runs!
+        self.clock.now = T0 + 60
+        peer_reads_saw_t1_flushed = []
+        real_read_peers = s2._read_peer_records
+
+        def check_flushed_first(errors):
+            times = [r["time"] for r in self.log(l2) if "proposal" in r]
+            peer_reads_saw_t1_flushed.append(T0 + 60 in times)
+            return real_read_peers(errors)
+
+        with mock.patch.object(s2, "_read_peer_records", check_flushed_first):
+            self.assertEqual(s2.tick(), 1)
+        self.assertEqual(peer_reads_saw_t1_flushed, [True])
+        self.assertEqual((s2.core.step, s2.core.seq_no, s2.core.voted_step), (T0 + 60, 2, 0))
+        # No vote was ever cast for T0, and sequence numbers are strictly monotonic [1, 2].
+        self.assertEqual([r["seq_no"] for r in self.log(l2)], [1, 2])
+        self.assertFalse(any("vote" in r for r in self.log(l2)))
+        s2.close()
+
+    def test_equivocator_exclusion_is_scoped_per_step_across_restart(self):
+        # Find step_next = step + 60 where signer 3 is rank-0 slot leader at step_next.
+        step = T0
+        while Q.slot_leader(step + 60, 0, epoch=7) != 3:
+            step += 60
+        step_next = step + 60
+        self.clock.now = step
+        equiv_relay = os.path.join(self.base, "equiv-relay.log")
+        peer_list = self.peer_paths() + [equiv_relay]
+
+        def make_s(i):
+            cfg_b = signer_config(self.base, i)["beacon"] | {"tau_rot": 3600}
+            return self.peer_signer(
+                i, LiveSource(self.clock, lambda st, i=i: live_markets(100 + (st - step) // 60,
+                                                                       spread_bps=(i - 4) * 3)),
+                peers=peer_list,
+                beacon=cfg_b,
+            )
+
+        # At `step`, signer 3 publishes a proposal plus conflicting root, proposal and vote.
+        s3 = make_s(3)
+        self.assertEqual(s3.tick(), 1)
+        s3.close()
+        rec0 = self.log(3)[0]
+        prop0 = S.proposal_of(rec0)
+        att0 = S.root_of(rec0)
+        rival_att0 = replace(att0, markets_root=b"\x77" * 32, signature=b"").sign(SECRETS[2])
+        rival_cp0 = replace(prop0.checkpoint,
+                            anchors=(replace(prop0.checkpoint.anchors[0], premium_e8=5_000),)
+                            + prop0.checkpoint.anchors[1:])
+        rival_prop0 = Q.CheckpointProposal(KEYS[2], prop0.markets_root, prop0.seq_no,
+                                           rival_cp0).sign(SECRETS[2])
+        v_a = prop0.checkpoint.sign(SECRETS[2])
+        v_b = rival_cp0.sign(SECRETS[2])
+        append(
+            equiv_relay,
+            {"message": rival_att0.message().hex(), "signature": rival_att0.signature.hex()},
+            {"proposal": rival_prop0.message().hex(),
+             "proposal_signature": rival_prop0.signature.hex()},
+            S.vote_record(prop0.checkpoint, v_a),
+            S.vote_record(rival_cp0, v_b),
+        )
+
+        # Honest signers (all 6 others) run at `step`: Keep signer_stay open across minutes,
+        # while signer_restart closes and restarts from disk between `step` and `step_next`!
+        others = [i for i in range(1, 8) if i != 3]
+        stay_id, restart_id = others[0], others[1]
+        s_stay = make_s(stay_id)
+        self.assertEqual(s_stay.tick(), 1)
+        self.assertIn(KEYS[2], s_stay._equivocators)
+        for i in others[1:]:
+            s = make_s(i)
+            s.tick()
+            s.close()
+        self.clock.now = step + 15
+        s_stay.tick()
+        self.assertEqual(s_stay.core.voted_step, step)
+        for i in others[1:]:
+            s = make_s(i)
+            s.tick()
+            self.assertEqual(s.core.voted_step, step)
+            s.close()
+        w = self.watcher()
+        self.assertEqual(w.round()["certs"], 1)
+
+        # At `step_next`, signer 3 is rank-0 slot leader and publishes one valid monotonic round
+        # while all `step` equivocation records remain in signer 3's log.
+        self.clock.now = step_next
+        s3 = make_s(3)
+        self.assertEqual(s3.tick(), 1)
+        self.assertEqual(s3.core.voted_step, step_next)
+        s3.close()
+
+        # Both the continuously-open s_stay AND freshly-restarted s_restart agree on signer 3!
+        self.assertEqual((s_stay.tick(), s_stay.errors), (1, {}))
+        self.assertEqual(s_stay.core.voted_step, step_next)
+        s_stay.close()
+
+        s_restart = make_s(restart_id)
+        self.assertEqual((s_restart.tick(), s_restart.errors), (1, {}))
+        self.assertEqual(s_restart.core.voted_step, step_next)
+        s_restart.close()
+
+        vote_stay = next(r["checkpoint"] for r in self.log(stay_id)
+                         if "checkpoint" in r and r["time"] == step_next)
+        vote_restart = next(r["checkpoint"] for r in self.log(restart_id)
+                            if "checkpoint" in r and r["time"] == step_next)
+        prop3_next = next(S.proposal_of(r) for r in self.log(3)
+                          if "proposal" in r and r["time"] == step_next)
+        self.assertEqual(vote_stay, prop3_next.checkpoint.message().hex())
+        self.assertEqual(vote_restart, vote_stay)
 
 
 class Programs(Offline):
