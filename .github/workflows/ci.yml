@@ -33,6 +33,8 @@ jobs:
         run: python3 tests/test_perp_coordinator.py
       - name: Format 3 signer and watcher daemons
         run: python3 tests/test_perp_daemon.py
+      - name: Format 3 5-of-7 committee end-to-end
+        run: python3 tests/test_perp_e2e.py
       - name: the signer
         run: python3 tests/test_signer.py
       - name: the bond and the watcher
