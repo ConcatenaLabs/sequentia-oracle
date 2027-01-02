@@ -648,6 +648,217 @@ class Equivocations(unittest.TestCase):
         self.d.forget_before(STEP + 1)
         self.assertIsNone(self.d.observe_root(other))
 
+    def test_conflicting_proposals(self):
+        one, two = checkpoint(), checkpoint(fund=1)
+        p1 = Q.CheckpointProposal(KEYS[0], b"\x11" * 32, 1, one).sign(SECRETS[0])
+        p2 = Q.CheckpointProposal(KEYS[0], b"\x22" * 32, 1, two).sign(SECRETS[0])
+        self.assertIsNone(self.d.observe_proposal(p1))
+        self.assertIsNone(self.d.observe_proposal(replace(p1, signature=b"").sign(SECRETS[0], b"\x05" * 32)))
+        self.assertIsNone(self.d.observe_proposal(
+            Q.CheckpointProposal(KEYS[1], b"\x22" * 32, 1, two).sign(SECRETS[1])))
+        evidence = self.d.observe_proposal(p2)
+        slot = ("proposal", one.chain_id, one.committee_hash, STEP)
+        self.assertEqual(evidence, K.Equivocation(
+            K.PROPOSAL, KEYS[0], slot, (p1.message(), p1.signature), (p2.message(), p2.signature)))
+        self.assertTrue(evidence.verify())
+        self.assertFalse(evidence.bond_slashable)
+        # Cross-epoch double proposal for the same slot is also caught.
+        d2 = K.EquivocationDetector(KEYS)
+        p_epoch = Q.CheckpointProposal(KEYS[0], b"\x11" * 32, 1, checkpoint(epoch=8)).sign(SECRETS[0])
+        self.assertIsNone(d2.observe_proposal(p1))
+        ev_epoch = d2.observe_proposal(p_epoch)
+        self.assertIsNotNone(ev_epoch)
+        self.assertEqual(ev_epoch.slot, slot)
+        self.assertTrue(ev_epoch.verify())
+        # Forgeries and untracked keys are refused without poisoning the slot.
+        for bad in (replace(p2, signature=flipped(p2.signature)),
+                    replace(p2, signature=b""),
+                    Q.CheckpointProposal(ALL_KEYS[7], b"\x11" * 32, 1, one).sign(SECRETS[7]),
+                    None):
+            self.assertRaises(ValueError, d2.observe_proposal, bad)
+
+
+def _live_proposal(r, step, *, seq, spot_bps=0, fut_bps=0, premium_e8=0, roll_seconds=0,
+                   cycle=0, cert=None):
+    """Realistic Format 3 root, openings, leaves, anchors and signed proposal for signer r."""
+    btc_idx = 100_000 * F.E8 * (10_000 + spot_bps) // 10_000
+    f1 = 70 * F.E8 * (10_000 + fut_bps) // 10_000
+    f2 = 72 * F.E8 * (10_000 + fut_bps) // 10_000
+    if cert is None:
+        btc_state = F.MarketState(SERVED[0].leaf(btc_idx, btc_idx, 0, 1)).advance(
+            step, 1, price=btc_idx, premium_e8=premium_e8,
+            samples=[(t, F.mark_price(btc_idx, premium_e8)) for t in range(step - 55, step, 5)],
+        )
+        wti_idx = F.futures_index(f1, f2, roll_seconds)
+        wti_state = F.MarketState(SERVED[1].leaf(wti_idx, wti_idx, 0, 1), roll_seconds, cycle=cycle).advance(
+            step, 1, futures=(f1, f2), open_seconds=roll_seconds, premium_e8=premium_e8, cycle=cycle,
+            samples=[(t, F.mark_price(wti_idx, premium_e8)) for t in range(step - 55, step, 5)],
+        )
+    else:
+        quorum = dict(cert=cert, committee=KEYS, chain_id=CHAIN, epoch=7, market_ids=IDS)
+        btc_state = F.MarketState(SERVED[0].leaf(btc_idx, btc_idx, 0, 1)).advance(
+            step, 1, price=btc_idx, premium_e8=premium_e8,
+            samples=[(t, F.mark_price(btc_idx, premium_e8)) for t in range(step - 55, step, 5)],
+            **quorum,
+        )
+        wti_idx = F.futures_index(f1, f2, roll_seconds)
+        wti_state = F.MarketState(SERVED[1].leaf(wti_idx, wti_idx, 0, 1)).advance(
+            step, 1, futures=(f1, f2), open_seconds=roll_seconds, premium_e8=premium_e8, cycle=cycle,
+            samples=[(t, F.mark_price(wti_idx, premium_e8)) for t in range(step - 55, step, 5)],
+            **quorum,
+        )
+    leaves = (btc_state.leaf, wti_state.leaf)
+    anchors = (
+        Q.Anchor(0, btc_state.leaf.i_fund, 0, 0, btc_state.premium_e8, 0, 0),
+        Q.Anchor(22, wti_state.leaf.i_fund, f1, f2, wti_state.premium_e8, wti_state.roll_seconds,
+                 wti_state.cycle),
+    )
+    tree = P.MarketTree(leaves)
+    att = P.AttestationV3(KEYS[r - 1], step, tree.root, seq, beacon(r)).sign(SECRETS[r - 1])
+    openings = {leaf.market_id: (leaf, tree.proof(leaf.market_id)) for leaf in leaves}
+    cp = Q.Checkpoint(CHAIN, Q.committee_digest(KEYS), 7, step, anchors)
+    prop = Q.CheckpointProposal(KEYS[r - 1], tree.root, seq, cp).sign(SECRETS[r - 1])
+    return prop, att, openings, {x.market_id: x for x in leaves}, {a.market_id: a for a in anchors}
+
+
+class Proposals(unittest.TestCase):
+    def test_five_of_seven_converge_across_minutes_with_differing_live_feeds(self):
+        spreads = {1: -25, 2: -12, 3: 0, 4: 11, 5: 24, 6: -8, 7: 17}
+        premiums = {1: -4_000, 2: -1_500, 3: 500, 4: 2_500, 5: 6_000, 6: 0, 7: 3_000}
+        # Five online signers (two offline) run two consecutive minutes with roll progress.
+        online = (1, 2, 4, 5, 7)
+        coordinators = {r: coordinator() for r in online}
+        prev_cert = None
+        for idx, (step, roll_s) in enumerate(((STEP, 600), (STEP + 60, 660)), start=1):
+            built = {
+                r: _live_proposal(r, step, seq=idx, spot_bps=spreads[r], fut_bps=spreads[r] // 2,
+                                  premium_e8=premiums[r], roll_seconds=roll_s, cert=prev_cert)
+                for r in online
+            }
+            chosen_cps = set()
+            for verifier in online:
+                c = coordinators[verifier]
+                c.begin_step(step)
+                _, _, _, local_leaves, local_anchors = built[verifier]
+                for sender in online:
+                    prop, att, openings, _, _ = built[sender]
+                    c.submit_proposal(prop, att, openings, beacon=beacon(sender),
+                                      local_leaves=local_leaves, local_anchors=local_anchors,
+                                      max_deviation_bps=100)
+                # Rank 0 may be one of the two offline signers; advancing max_rank finds the
+                # highest-priority online slot leader deterministically on every verifier.
+                chosen = None
+                for rank in range(7):
+                    chosen = c.select_proposal(max_rank=rank)
+                    if chosen is not None:
+                        break
+                self.assertIsNotNone(chosen)
+                chosen_cps.add(chosen.checkpoint)
+                self.assertIsNotNone(c.median_proposal())
+            self.assertEqual(len(chosen_cps), 1)
+            (agreed_cp,) = chosen_cps
+            votes = tuple(agreed_cp.sign(SECRETS[r - 1]) for r in online)
+            certs = []
+            for verifier in online:
+                c = coordinators[verifier]
+                for v in votes:
+                    cert = c.submit_vote(agreed_cp, v)
+                self.assertIsNotNone(cert)
+                certs.append(cert.encode())
+            # All five signers produce the exact same QuorumStepCert wire bytes.
+            self.assertEqual(len(set(certs)), 1)
+            prev_cert = Q.QuorumStepCert.decode(certs[0])
+            self.assertTrue(prev_cert.verify(KEYS, chain_id=CHAIN, epoch=7, step=step, market_ids=IDS))
+
+    def test_out_of_bounds_and_manipulated_proposals_are_rejected(self):
+        c = coordinator()
+        c.begin_step(STEP)
+        leader = c.leader(0)
+        follower = c.leader(1)
+        _, _, _, local_leaves, local_anchors = _live_proposal(follower, STEP, seq=1, spot_bps=5)
+
+        # 1. Price, futures leg, TWAP and premium deviations beyond max_deviation_bps (100 bps).
+        for bad_kw in (dict(spot_bps=150), dict(fut_bps=150), dict(premium_e8=1_500_000),
+                       dict(roll_seconds=60)):
+            prop, att, openings, _, _ = _live_proposal(leader, STEP, seq=1, **bad_kw)
+            self.assertRaises(ValueError, K.verify_proposal, prop, att, openings,
+                              committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+                              local_leaves=local_leaves, local_anchors=local_anchors,
+                              beacon=beacon(leader), max_deviation_bps=100)
+
+        # 2. Manipulated funding in anchor disagreeing with leaf or certified step.
+        prop, att, openings, _, _ = _live_proposal(leader, STEP, seq=1, spot_bps=10)
+        bad_cp = replace(prop.checkpoint, anchors=(
+            replace(prop.checkpoint.anchors[0], i_fund=prop.checkpoint.anchors[0].i_fund + 1),
+            prop.checkpoint.anchors[1],
+        ))
+        bad_prop = Q.CheckpointProposal(KEYS[leader - 1], att.markets_root, 1, bad_cp).sign(
+            SECRETS[leader - 1])
+        self.assertRaises(ValueError, K.verify_proposal, bad_prop, att, openings,
+                          committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+                          local_leaves=local_leaves, local_anchors=local_anchors)
+
+        # 3. Closed 24/7 crypto market in Format 3 leaf is rejected even without local reference.
+        closed_btc = SERVED[0].leaf(100_000 * F.E8, 100_000 * F.E8, 0, 0)
+        wti_leaf = openings[22][0]
+        bad_tree = P.MarketTree((closed_btc, wti_leaf))
+        bad_att = P.AttestationV3(KEYS[leader - 1], STEP, bad_tree.root, 1, beacon(leader)).sign(
+            SECRETS[leader - 1])
+        bad_openings = {0: (closed_btc, bad_tree.proof(0)), 22: (wti_leaf, bad_tree.proof(22))}
+        closed_prop = Q.CheckpointProposal(KEYS[leader - 1], bad_tree.root, 1, prop.checkpoint).sign(
+            SECRETS[leader - 1])
+        self.assertRaisesRegex(ValueError, "cannot close", K.verify_proposal, closed_prop, bad_att,
+                               bad_openings, committee=KEYS, descriptors=SERVED, chain_id=CHAIN,
+                               epoch=7, step=STEP)
+
+        # 4. Timestamp mismatch, non-monotonic seq_no, wrong beacon and broken Merkle proof.
+        wrong_time = P.AttestationV3(KEYS[leader - 1], STEP + 60, att.markets_root, 1,
+                                     beacon(leader)).sign(SECRETS[leader - 1])
+        self.assertRaisesRegex(ValueError, "time", K.verify_proposal, prop, wrong_time, openings,
+                               committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP)
+        self.assertRaisesRegex(ValueError, "non-monotonic", K.verify_proposal, prop, att, openings,
+                               committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+                               last_seq_no=1)
+        self.assertRaises(ValueError, K.verify_proposal, prop, att, openings,
+                          committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+                          beacon=beacon(follower))
+        tampered_openings = openings | {0: (openings[0][0], (bytes(32),) * 8)}
+        self.assertRaisesRegex(ValueError, "invalid opening", K.verify_proposal, prop, att,
+                               tampered_openings, committee=KEYS, descriptors=SERVED, chain_id=CHAIN,
+                               epoch=7, step=STEP)
+
+    def test_leader_rotation_and_equivocator_disqualification(self):
+        c = coordinator()
+        c.begin_step(STEP)
+        r0, r1, r2 = c.leader(0), c.leader(1), c.leader(2)
+        p0, a0, o0, _, _ = _live_proposal(r0, STEP, seq=1, spot_bps=0)
+        p1, a1, o1, _, _ = _live_proposal(r1, STEP, seq=1, spot_bps=10)
+        p2, a2, o2, _, _ = _live_proposal(r2, STEP, seq=1, spot_bps=-10)
+
+        # When r0 is offline, max_rank=0 waits and max_rank=1 rotates to r1.
+        c.submit_proposal(p1, a1, o1, beacon=beacon(r1))
+        c.submit_proposal(p2, a2, o2, beacon=beacon(r2))
+        self.assertIsNone(c.select_proposal(max_rank=0))
+        self.assertEqual(c.select_proposal(max_rank=1), p1)
+
+        # Two Byzantine votes for r1 cannot displace an honest r0 once r0 arrives.
+        c.submit_proposal(p0, a0, o0, beacon=beacon(r0))
+        for voter in (r1, r2):
+            c.submit_vote(p1.checkpoint, p1.checkpoint.sign(SECRETS[voter - 1]))
+        self.assertEqual(c.select_proposal(max_rank=1), p0)
+
+        # A forged second proposal in r0's name does not disqualify r0.
+        rival0, ra0, ro0, _, _ = _live_proposal(r0, STEP, seq=2, spot_bps=15)
+        forged = replace(rival0, signature=flipped(rival0.signature))
+        self.assertRaises(ValueError, c.submit_proposal, forged, ra0, ro0, beacon=beacon(r0))
+        self.assertEqual(c.select_proposal(max_rank=1), p0)
+
+        # A genuine double-signed proposal by r0 disqualifies r0 and rotates to r1.
+        with self.assertRaisesRegex(ValueError, "already proposed"):
+            c.submit_proposal(rival0, ra0, ro0, beacon=beacon(r0))
+        self.assertIsNone(c.select_proposal(max_rank=0))
+        self.assertEqual(c.select_proposal(max_rank=1), p1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -430,6 +430,57 @@ class Certificates(unittest.TestCase):
                         jump = size * ((median.mark - before) * P.Q32 - median.i_fund)
                         self.assertEqual(jump, 0)
 
+    def test_proposal_codec_domain_and_schedule(self):
+        self.assertEqual(Q.PROPOSAL_TAG, "Sequentia/oracle/perp-proposal")
+        self.assertNotEqual(Q.PROPOSAL_TAG, Q.TAG)
+        order = Q.leader_order(STEP, epoch=7)
+        self.assertEqual(len(order), 7)
+        self.assertEqual(set(order), set(range(1, 8)))
+        for rank, index in enumerate(order):
+            self.assertEqual(Q.slot_leader(STEP, rank, epoch=7), index)
+            self.assertEqual(Q.proposal_rank(index, STEP, epoch=7), rank)
+        # Advancing one minute rotates the primary slot leader by one position.
+        self.assertEqual(Q.leader_order(STEP + 60, epoch=7), order[1:] + order[:1])
+        for bad_rank in (-1, 7, True):
+            self.assertRaises(ValueError, Q.slot_leader, STEP, bad_rank)
+        for bad_index in (0, 8, True):
+            self.assertRaises(ValueError, Q.proposal_rank, bad_index, STEP)
+        self.assertRaises(ValueError, Q.slot_leader, STEP + 1)
+
+        root = b"\xdd" * 32
+        prop = Q.CheckpointProposal(KEYS[0], root, 42, self.cp).sign(SECRETS[0])
+        raw = prop.message()
+        self.assertEqual(len(raw), 72 + len(self.cp.message()))
+        self.assertEqual(Q.CheckpointProposal.decode(raw, prop.signature), prop)
+        self.assertTrue(prop.verify(KEYS, **self.context))
+        for cut in (0, 71, 72, len(raw) - 1):
+            self.assertRaises(ValueError, Q.CheckpointProposal.decode, raw[:cut])
+        self.assertRaises(ValueError, Q.CheckpointProposal.decode, raw + b"\x00")
+        self.assertRaises(ValueError, prop.sign, SECRETS[1])
+        # Proposal signatures are domain-separated from QuorumStepCert votes and Format 3 roots.
+        self.assertFalse(A.schnorr_verify(KEYS[0], self.cp.digest(), prop.signature))
+        qc_sig = self.cp.sign(SECRETS[0])[1]
+        self.assertFalse(replace(prop, signature=qc_sig).verify(KEYS, **self.context))
+        for change in (dict(chain_id=b"\x01" * 32), dict(epoch=8), dict(step=STEP + 60),
+                       dict(market_ids=(0,))):
+            self.assertFalse(prop.verify(KEYS, **(self.context | change)))
+        stranger = Q.CheckpointProposal(A.xonly_pubkey(SECRETS[7]), root, 42,
+                                        self.cp).sign(SECRETS[7])
+        self.assertFalse(stranger.verify(KEYS, **self.context))
+
+        # Componentwise median checkpoint resists two Byzantine outliers.
+        cps = [
+            Q.Checkpoint(self.chain_id, self.committee_hash, 7, STEP, (
+                Q.Anchor(0, 100 + k, premium_e8=1000 + 10 * k),
+                Q.Anchor(22, -500 + k, (70 + k) * F.E8, (72 + k) * F.E8, 2000 + 10 * k, 600, 0),
+            ))
+            for k in (4, 0, 10**9, 2, -10**9)
+        ]
+        med = Q.median_checkpoint(cps)
+        self.assertEqual(med.anchors[0], Q.Anchor(0, 102, premium_e8=1020))
+        self.assertEqual(med.anchors[1],
+                         Q.Anchor(22, -498, 72 * F.E8, 74 * F.E8, 2020, 600, 0))
+
 
 class Feed(unittest.TestCase):
     def test_twap_window(self):
