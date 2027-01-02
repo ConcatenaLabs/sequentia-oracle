@@ -549,9 +549,9 @@ accruing funding or advancing within-cycle weight, and permits a held
 handoff to `(0, cycle + 1)` once the certified prior cycle reached
 `432,000` seconds. If a `step - 60` certificate arrives only mid-minute
 after a signer already flushed phase 1 with held leaves, that signer's
-phase-1 root stays immutable (at most one transient missed certificate
-minute before the committee re-converges on the held baseline at the next
-minute). If a floor-halted certificate is held at unchanged `roll_seconds`,
+phase-1 root stays immutable; once a common certificate is readable and a
+timely quorum has compatible observations, the committee can re-converge
+on the held baseline on a subsequent minute. If a floor-halted certificate is held at unchanged `roll_seconds`,
 `roll_delta` returns zero; advancing progress from a floor-halted
 certificate is rejected.
 

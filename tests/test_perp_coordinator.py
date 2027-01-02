@@ -1179,6 +1179,31 @@ class Proposals(unittest.TestCase):
         d.forget_before(STEP, max_time=STEP)
         self.assertEqual(len(d._messages), 1)
 
+    def test_begin_step_clears_equivocators_while_preserving_sequence_floor(self):
+        c = coordinator()
+        c.begin_step(STEP)
+        r0, r1 = c.leader(0), c.leader(1)
+        p0_a, a0_a, o0_a, _, _ = _live_proposal(r0, STEP, seq=5, spot_bps=0)
+        p0_b, a0_b, o0_b, _, _ = _live_proposal(r0, STEP, seq=6, fut_bps=10)
+        c.submit_proposal(p0_a, a0_a, o0_a, beacon=beacon(r0))
+        with self.assertRaisesRegex(ValueError, "already proposed"):
+            c.submit_proposal(p0_b, a0_b, o0_b, beacon=beacon(r0))
+        c.submit_vote(p0_a.checkpoint, p0_a.checkpoint.sign(SECRETS[r1 - 1]))
+        with self.assertRaisesRegex(ValueError, "already voted"):
+            c.submit_vote(p0_b.checkpoint, p0_b.checkpoint.sign(SECRETS[r1 - 1]))
+        self.assertEqual(c._equivocators, {r0, r1})
+
+        c.begin_step(STEP + 60)
+        self.assertEqual(c._equivocators, set())
+        p0_stale, a0_stale, o0_stale, _, _ = _live_proposal(r0, STEP + 60, seq=5, spot_bps=0)
+        with self.assertRaisesRegex(ValueError, "non-monotonic"):
+            c.submit_proposal(p0_stale, a0_stale, o0_stale, beacon=beacon(r0))
+        p0_next, a0_next, o0_next, _, _ = _live_proposal(r0, STEP + 60, seq=6, spot_bps=0)
+        p1_next, a1_next, o1_next, _, _ = _live_proposal(r1, STEP + 60, seq=6, spot_bps=0)
+        self.assertEqual(c.submit_proposal(p0_next, a0_next, o0_next, beacon=beacon(r0)), p0_next)
+        self.assertEqual(c.submit_proposal(p1_next, a1_next, o1_next, beacon=beacon(r1)), p1_next)
+        self.assertIsNone(c.submit_vote(p0_next.checkpoint, p0_next.checkpoint.sign(SECRETS[r1 - 1])))
+
 
 if __name__ == "__main__":
     unittest.main()

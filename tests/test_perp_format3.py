@@ -376,9 +376,17 @@ class Certificates(unittest.TestCase):
         self.assertEqual((reopened_after_handoff.cycle, reopened_after_handoff.roll_seconds), (1, 0))
         self.assertEqual(reopened_after_handoff.leaf.i_fund, 0)
 
-        # Without a certificate, contract cycle must not advance and held weight stays fixed.
-        self.assertRaises(ValueError, state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
-                          cycle=1, samples=samples(step, 72 * F.E8))
+        # Persisted verified completed baseline permits zero-second handoff, while an uncertified
+        # local completion is rejected.
+        persisted_handoff = state.advance(
+            step, 1, futures=(72 * F.E8, 74 * F.E8), open_seconds=0, cycle=1,
+            samples=samples(step, 72 * F.E8),
+        )
+        self.assertEqual((persisted_handoff.cycle, persisted_handoff.roll_seconds), (1, 0))
+        self.assertEqual(persisted_handoff.leaf.i_fund, 0)
+        self.assertRaises(ValueError, replace(state, certified=None).advance, step, 1,
+                          futures=(72 * F.E8, 74 * F.E8), cycle=1,
+                          samples=samples(step, 72 * F.E8))
         held_without_cert = state.advance(
             step, 1, futures=(72 * F.E8, 74 * F.E8),
             samples=samples(step, 72 * F.E8),
@@ -637,9 +645,14 @@ class Feed(unittest.TestCase):
                 STEP + 120, 1, price=91, premium_e8=5000,
                 cert=cert_div, committee=KEYS, chain_id=bytes(32), epoch=7, market_ids=(8,),
             )
-            self.assertEqual(reopened.leaf.i_fund, 33)
+            self.assertEqual(reopened.leaf.i_fund, 999)
             self.assertEqual(reopened.leaf.mark, 100)
             self.assertFalse(reopened.pending_dividend)
+
+        persisted_div = replace(closed, certified=(999, 0, 0)).advance(
+            STEP, 1, price=91, premium_e8=5000, dividend=(100, 9),
+        )
+        self.assertEqual(persisted_div.leaf.i_fund, 999)
 
         # Terminal dividend accepted at halted ex-open (flags=3) clears pending flags.
         term_halted = closed.advance(STEP, 3, dividend=(100, 100))
@@ -653,6 +666,42 @@ class Feed(unittest.TestCase):
             self.assertEqual(state.leaf, replace(closed.leaf, flags=3))
             self.assertEqual(state.advance(STEP + 60, 1, price=999), state)
             self.assertRaises(ValueError, state.sigma.index, 100)
+
+    def test_persisted_completed_roll_handoff_and_uncertified_rejection(self):
+        f1, f2 = 70 * F.E8, 72 * F.E8
+        persisted = F.MarketState(
+            DESCRIPTORS[22].leaf(f2, f2, 555, 1),
+            roll_seconds=C.ROLL_SECONDS,
+            certified=(555, C.ROLL_SECONDS, 0),
+            cycle=0,
+        )
+        for open_s in (0, 60):
+            handed = persisted.advance(
+                STEP + 120, 1, futures=(f1, f2), open_seconds=open_s, cycle=1,
+                samples=samples(STEP + 120, f1),
+            )
+            self.assertEqual((handed.roll_seconds, handed.cycle, handed.leaf.i_fund), (0, 1, 555))
+            self.assertEqual(handed.leaf.mark, f1)
+
+        uncertified = replace(persisted, certified=None)
+        self.assertRaisesRegex(
+            ValueError, "without certificate",
+            uncertified.advance, STEP + 120, 1, futures=(f1, f2), open_seconds=0, cycle=1,
+            samples=samples(STEP + 120, f1),
+        )
+
+        cp_done = Q.Checkpoint(
+            bytes(32), Q.committee_digest(KEYS), 7, STEP,
+            (Q.Anchor(22, 777, f1, f2, 0, C.ROLL_SECONDS, 0),),
+        )
+        cert_done = Q.QuorumStepCert(cp_done, tuple(cp_done.sign(s) for s in SECRETS[:5]))
+        from_older = uncertified.advance(
+            STEP + 120, 1, futures=(f1, f2), open_seconds=0, cycle=1,
+            samples=samples(STEP + 120, f1),
+            cert=cert_done, committee=KEYS, chain_id=bytes(32), epoch=7, market_ids=(22,),
+        )
+        self.assertEqual((from_older.roll_seconds, from_older.cycle, from_older.leaf.i_fund),
+                         (0, 1, 777))
 
 
 if __name__ == "__main__":

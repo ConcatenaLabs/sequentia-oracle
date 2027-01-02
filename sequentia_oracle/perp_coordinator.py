@@ -182,9 +182,7 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                                              != (prev_anchor.roll_seconds, prev_anchor.cycle)):
                         raise ValueError(f"market {mid} held roll schedule disagrees with certified state")
                 if anchor.i_fund != prev_anchor.i_fund:
-                    if not (mid in dividend_ids and local_anchors is not None
-                            and anchor.i_fund == local_anchors[mid].i_fund):
-                        raise ValueError(f"market {mid} held funding disagrees with certified state")
+                    raise ValueError(f"market {mid} held funding disagrees with certified state")
         elif prev_anchor is not None:
             if anchor != prev_anchor:
                 raise ValueError(f"market {mid} non-open anchor does not preserve certified state")
@@ -229,18 +227,17 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                 if anchor.i_fund != local_anchor.i_fund:
                     raise ValueError(f"market {mid} uncertified funding disagrees with local state")
             elif mid in dividend_ids:
-                clamped_lp = min(2_000_000, max(-2_000_000, local_anchor.premium_e8))
-                local_idx = max(1, round_half_away(local_leaf.mark * E8, E8 + clamped_lp))
-                max_idx = (local_idx * (10_000 + max_deviation_bps)) // 10_000 + 2
-                max_rate = min(50_000, abs(local_rate) + eff_funding_rate_e8)
-                step_bound = (max_idx * max_rate * Q32) // (60 * E8) + 2
                 if accrues:
+                    clamped_lp = min(2_000_000, max(-2_000_000, local_anchor.premium_e8))
+                    local_idx = max(1, round_half_away(local_leaf.mark * E8, E8 + clamped_lp))
+                    max_idx = (local_idx * (10_000 + max_deviation_bps)) // 10_000 + 2
+                    max_rate = min(50_000, abs(local_rate) + eff_funding_rate_e8)
+                    step_bound = (max_idx * max_rate * Q32) // (60 * E8) + 2
                     if (abs(anchor.i_fund - prev_anchor.i_fund) > step_bound
                             or abs(anchor.i_fund - local_anchor.i_fund) > step_bound):
                         raise ValueError(
                             f"market {mid} dividend-open funding deviates beyond tolerance")
-                elif (anchor.i_fund not in (prev_anchor.i_fund, local_anchor.i_fund)
-                      or abs(anchor.i_fund - prev_anchor.i_fund) > step_bound):
+                elif anchor.i_fund != prev_anchor.i_fund:
                     raise ValueError(
                         f"market {mid} dividend-open funding deviates beyond tolerance")
             elif accrues and leaf.flags == SESSION_OPEN:
@@ -378,6 +375,7 @@ class QuorumCoordinator:
         self.step = step
         self._proposals = {}
         self._votes = {}
+        self._equivocators.clear()
 
     def leader(self, rank=0, *, step=None):
         """1-based deterministic slot leader index for fallback `rank` (0..6)."""

@@ -361,9 +361,9 @@ already set aside is never chosen. With none left, nothing is signed.
 With `peers` set, phase 1 commits and flushes the Format 3 root and
 `CheckpointProposal` before reading any peer log. If `step - 60` arrives in
 `certs` only mid-minute (after phase 1 already committed held leaves), phase 2
-refreshes the persisted certificate baseline without rewriting phase 1; at most
-that single minute misses a certificate before the committee converges on the
-held baseline at `step + 60` and resumes accrual after the next certificate.
+refreshes the persisted certificate baseline without rewriting phase 1;
+recovery on subsequent minutes remains conditional on certificate
+availability, compatible observations, and timely quorum participation.
 
 ### What a restart does
 

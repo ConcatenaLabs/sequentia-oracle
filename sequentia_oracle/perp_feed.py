@@ -269,7 +269,7 @@ class MarketState:
             elif next_cycle == held_cycle:
                 seconds = held_seconds
             elif (next_cycle == held_cycle + 1 and held_seconds == ROLL_SECONDS
-                  and (held_anchor is not None or next_cycle == self.cycle)):
+                  and certified is not None):
                 seconds = 0
             else:
                 raise ValueError("invalid contract cycle transition without certificate")
@@ -285,9 +285,7 @@ class MarketState:
             twap = mark
         else:
             twap = twap60((*samples, (step, mark)), step)
-        if dividend_open:
-            fund = self.leaf.i_fund
-        elif anchor is not None:
+        if not dividend_open and anchor is not None:
             fund += base_funding(index, premium) + delta_roll * Q32
         leaf = replace(self.leaf, mark=mark, twap60=twap, i_fund=fund, flags=flags)
         return MarketState(leaf, seconds, premium, sigma, certified,

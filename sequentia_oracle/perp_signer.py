@@ -740,6 +740,7 @@ class PendingRound:
     dividend_opens: tuple[int, ...] = ()
     published_at: int | None = None
     roll_targets: tuple[tuple[int, int, int], ...] = ()
+    cert_required: bool = False
 
     def dump(self):
         out = {"message": self.attestation.message().hex(),
@@ -754,6 +755,8 @@ class PendingRound:
             out["published_at"] = self.published_at
         if self.roll_targets:
             out["roll_targets"] = [list(item) for item in self.roll_targets]
+        if self.cert_required:
+            out["cert_required"] = True
         return out
 
     @classmethod
@@ -781,8 +784,11 @@ class PendingRound:
             check_int("roll_seconds", seconds, 0, CATALOG[mid].roll_seconds)
             check_int("cycle", cycle, 0, 2**32 - 1)
             roll_targets.append((mid, seconds, cycle))
+        cert_required = d.get("cert_required", False)
+        if type(cert_required) is not bool:
+            raise ValueError("malformed cert_required flag")
         return cls(att, prop, cert_cp, unusable, dividend_opens, published_at,
-                   tuple(roll_targets))
+                   tuple(roll_targets), cert_required)
 
 
 @dataclass
@@ -995,6 +1001,53 @@ class PerpSigner:
         if mode not in (0o600, 0o400):
             raise ConfigError(f"{self._keyfile} is mode {mode:04o}. chmod 600 it")
 
+    def _matches_context(self, cp):
+        return (cp is not None
+                and (cp.chain_id, cp.committee_hash, cp.epoch)
+                == (self.chain_id, committee_digest(self.committee), self.epoch))
+
+    def _valid_checkpoint(self, cp):
+        return (self._matches_context(cp)
+                and tuple(a.market_id for a in cp.anchors) == MARKET_IDS)
+
+    def _normalize_core(self, core):
+        """Clear foreign-context certified checkpoints and repair stale pending baselines."""
+        changed = False
+        if core.cert_checkpoint is not None and not self._matches_context(core.cert_checkpoint):
+            core.cert_checkpoint = None
+            changed = True
+        pending = core.pending
+        if pending is not None:
+            p_cp = pending.cert_checkpoint
+            cert_required = pending.cert_required
+            if p_cp is not None and not self._matches_context(p_cp):
+                p_cp = None
+                cert_required = False
+            elif not self._matches_context(pending.proposal.checkpoint):
+                cert_required = False
+            valid_core_cp = (
+                core.cert_checkpoint
+                if (self._valid_checkpoint(core.cert_checkpoint)
+                    and core.cert_step <= core.cert_checkpoint.step <= core.step - 60)
+                else None
+            )
+            if p_cp is not None and (not self._valid_checkpoint(p_cp)
+                                     or p_cp.step < core.cert_step
+                                     or p_cp.step > core.step - 60):
+                if valid_core_cp is not None:
+                    p_cp = valid_core_cp
+                    cert_required = False
+                else:
+                    p_cp = None
+                    cert_required = core.cert_step > 0
+            elif p_cp is None and cert_required and valid_core_cp is not None:
+                p_cp = valid_core_cp
+                cert_required = False
+            if p_cp != pending.cert_checkpoint or cert_required != pending.cert_required:
+                core.pending = replace(pending, cert_checkpoint=p_cp, cert_required=cert_required)
+                changed = True
+        return changed
+
     def _load(self):
         """Take `core` from the disk and publish what no log has yet."""
         data = self.journal.load()
@@ -1015,6 +1068,7 @@ class PerpSigner:
                                    f"Restore it") from None
             if bound != self._bound():
                 raise JournalError(f"{self.journal.path} belongs to another key, chain or SEQ asset")
+            self._normalize_core(core)
             self._mark()
             self.journal.flush()
         self._reset_peer_cache()
@@ -1036,15 +1090,15 @@ class PerpSigner:
             raise ValueError("this key has signed before and its state is missing")
         core = Core.load(new["core"])
         last = Core(None) if old is None else Core.load(old["core"])
+        self._normalize_core(core)
+        if old is not None:
+            self._normalize_core(last)
         rounds = [json.loads(line) for line in lines["rounds"].splitlines()]
         if (len(rounds) > 1 or core.events < last.events or core.voted_step < last.voted_step
                 or core.cert_step < last.cert_step):
             raise ValueError("it is not one tick later")
         if (core.cert_checkpoint is not None
-                and ((core.cert_checkpoint.chain_id, core.cert_checkpoint.committee_hash,
-                      core.cert_checkpoint.epoch)
-                     != (self.chain_id, committee_digest(self.committee), self.epoch)
-                     or tuple(a.market_id for a in core.cert_checkpoint.anchors) != MARKET_IDS)):
+                and not self._valid_checkpoint(core.cert_checkpoint)):
             raise ValueError("its certified checkpoint belongs to another context")
         if (last.cert_checkpoint is not None and core.cert_step == last.cert_step
                 and core.cert_checkpoint != last.cert_checkpoint):
@@ -1364,6 +1418,11 @@ class PerpSigner:
     def _advance_peer_cache(self, step):
         if step <= self._cache_step:
             return
+        for raw, att in self._verified_roots.items():
+            if att.time < step:
+                prior = self._prior_roots.get(att.key)
+                if prior is None or att.seq_no > prior[1].seq_no:
+                    self._prior_roots[att.key] = (raw, att)
         self._detector.forget_before(step, max_time=step)
         self._equivocators.clear()
         self._verified_roots = {
@@ -1659,25 +1718,27 @@ class PerpSigner:
                 continue
             cur = anchors[mid]
             if accrues:
-                if mid in roll_map:
-                    sec, cyc = roll_map[mid]
+                if CATALOG[mid].roll_seconds:
+                    sec, cyc = roll_map.get(mid, (cur.roll_seconds, cur.cycle))
                     with contextlib.suppress(ValueError):
                         dr = roll_delta(prev_a, sec, cycle=cyc)
                         idx = futures_index(*priced.legs, sec)
                         fund = prev_a.i_fund + base_funding(idx, cur.premium_e8) + dr * Q32
                         anchors[mid] = replace(cur, i_fund=fund, roll_seconds=sec, cycle=cyc)
-                elif mid not in div_set:
+                elif mid in div_set:
+                    anchors[mid] = replace(cur, i_fund=prev_a.i_fund)
+                else:
                     cp_e8 = min(2_000_000, max(-2_000_000, cur.premium_e8))
                     idx = max(1, round_half_away(leaf.mark * E8, E8 + cp_e8))
                     fund = prev_a.i_fund + base_funding(idx, cur.premium_e8)
                     anchors[mid] = replace(cur, i_fund=fund)
             else:
                 sec, cyc = prev_a.roll_seconds, prev_a.cycle
-                if (CATALOG[mid].roll_seconds and priced.state.cycle == prev_a.cycle + 1
-                        and prev_a.roll_seconds == ROLL_SECONDS):
+                handoff_target = (priced.state.cycle == prev_a.cycle + 1
+                                  or (mid in roll_map and roll_map[mid][1] == prev_a.cycle + 1))
+                if CATALOG[mid].roll_seconds and handoff_target and prev_a.roll_seconds == ROLL_SECONDS:
                     sec, cyc = 0, prev_a.cycle + 1
-                fund = cur.i_fund if mid in div_set else prev_a.i_fund
-                anchors[mid] = replace(cur, i_fund=fund, roll_seconds=sec, cycle=cyc)
+                anchors[mid] = replace(cur, i_fund=prev_a.i_fund, roll_seconds=sec, cycle=cyc)
         return anchors
 
     def _vote_pending(self, core, now, errors, *, first_pass):
@@ -1687,14 +1748,16 @@ class PerpSigner:
             return None, False
         if self.max_age and now - core.step > self.max_age:
             return None, False
-        pending_changed = False
+        pending_changed = self._normalize_core(core)
+        pending = core.pending
         if pending.published_at is None:
             pending = replace(pending, published_at=now)
             core.pending = pending
             pending_changed = True
-        if (pending.cert_checkpoint is None and core.cert_checkpoint is not None
-                and core.cert_checkpoint.step <= core.step - 60):
-            pending = replace(pending, cert_checkpoint=core.cert_checkpoint)
+        if (pending.cert_checkpoint is None
+                and self._valid_checkpoint(core.cert_checkpoint)
+                and core.cert_step <= core.cert_checkpoint.step <= core.step - 60):
+            pending = replace(pending, cert_checkpoint=core.cert_checkpoint, cert_required=False)
             core.pending = pending
             pending_changed = True
         min_cert_step = max(MIN_TIME, core.cert_step)
@@ -1706,7 +1769,7 @@ class PerpSigner:
             new_cp = refreshed.checkpoint
             old_cp = pending.cert_checkpoint
             if new_cp.step >= core.cert_step and (old_cp is None or new_cp.step > old_cp.step):
-                pending = replace(pending, cert_checkpoint=new_cp)
+                pending = replace(pending, cert_checkpoint=new_cp, cert_required=False)
                 core.pending = pending
                 pending_changed = True
                 core.cert_step = new_cp.step
@@ -1715,6 +1778,19 @@ class PerpSigner:
                     p = core.markets.get(a.market_id)
                     if p is not None:
                         core.markets[a.market_id] = _sync_certified_priced(p, a)
+        elif pending_changed and pending.cert_checkpoint is not None:
+            for a in pending.cert_checkpoint.anchors:
+                p = core.markets.get(a.market_id)
+                if p is not None:
+                    core.markets[a.market_id] = _sync_certified_priced(p, a)
+        if (pending.cert_required and pending.cert_checkpoint is None) or (
+                pending.cert_checkpoint is not None
+                and pending.cert_checkpoint.step < core.cert_step):
+            errors.setdefault(
+                "certs",
+                f"ValueError: missing certified checkpoint at or after step {core.cert_step}",
+            )
+            return None, pending_changed
         self._advance_peer_cache(core.step)
         own_openings = self._verified_openings.get((core.step, pending.attestation.markets_root))
         if own_openings is None:
@@ -1746,10 +1822,16 @@ class PerpSigner:
         if found is None:
             return None
         step, observed = found
+        if core.cert_checkpoint is not None and not self._matches_context(core.cert_checkpoint):
+            core.cert_checkpoint = None
         cert = self._certificate(step, errors, min_step=max(MIN_TIME, core.cert_step))
         if cert is not None and cert.checkpoint.step < core.cert_step:
             cert = None
-        cert_cp = cert.checkpoint if cert is not None else core.cert_checkpoint
+        fallback_cp = (core.cert_checkpoint
+                       if (self._valid_checkpoint(core.cert_checkpoint)
+                           and core.cert_step <= core.cert_checkpoint.step <= step - 60)
+                       else None)
+        cert_cp = cert.checkpoint if cert is not None else fallback_cp
         prev_by_id = (None if cert_cp is None
                       else {a.market_id: a for a in cert_cp.anchors})
         quorum = dict(committee=self.committee, chain_id=self.chain_id, epoch=self.epoch,
@@ -1760,6 +1842,8 @@ class PerpSigner:
         for descriptor, market in zip(self.descriptors, CATALOG):
             mid = market.market_id
             prior = core.markets.get(mid)
+            if cert is None and prev_by_id is not None and prior is not None:
+                prior = _sync_certified_priced(prior, prev_by_id[mid])
             obs = observed.get(market.symbol)
             priced, reason = advance_market(
                 prior, descriptor, obs, step,
