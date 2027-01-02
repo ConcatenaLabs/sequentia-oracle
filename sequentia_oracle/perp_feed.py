@@ -118,11 +118,15 @@ def roll_delta(anchor, seconds, *, cycle=None):
     raise ValueError("invalid contract cycle transition")
 
 
+def funding_rate(premium_e8):
+    """Clamped hourly funding rate in 10^-8 units, in [-50_000, 50_000]."""
+    inner = _clamp(1250 - _integer(premium_e8), -50_000, 50_000)
+    return _clamp(premium_e8 + inner, -50_000, 50_000)
+
+
 def base_funding(index, premium_e8):
     """One minute of ordinary funding, in Q32 sub-atoms."""
-    inner = _clamp(1250 - _integer(premium_e8), -50_000, 50_000)
-    rate = _clamp(premium_e8 + inner, -50_000, 50_000)
-    return round_half_away(_integer(index) * rate * 60 * Q32, 3600 * E8)
+    return round_half_away(_integer(index) * funding_rate(premium_e8) * 60 * Q32, 3600 * E8)
 
 
 @dataclass(frozen=True)
@@ -204,16 +208,39 @@ class MarketState:
             if min(_integer(futures[0]), _integer(futures[1])) <= PRICE_FLOOR:
                 flags |= FEED_HALTED
         anchor = None
+        held_anchor = None
         certified = self.certified
         if cert is not None:
-            anchor = cert.anchor_for(mid, committee=committee, chain_id=chain_id,
-                                     epoch=epoch, next_step=step, market_ids=market_ids)
-            certified = (anchor.i_fund, anchor.roll_seconds, anchor.cycle)
+            cert_step = getattr(getattr(cert, "checkpoint", None), "step", None)
+            if type(cert_step) is not int or cert_step > step - 60:
+                raise ValueError("invalid quorum step certificate")
+            if cert_step == step - 60:
+                anchor = cert.anchor_for(mid, committee=committee, chain_id=chain_id,
+                                         epoch=epoch, next_step=step, market_ids=market_ids)
+                certified = (anchor.i_fund, anchor.roll_seconds, anchor.cycle)
+            else:
+                if not cert.verify(committee, chain_id=chain_id, epoch=epoch,
+                                   step=cert_step, market_ids=market_ids):
+                    raise ValueError("invalid quorum step certificate")
+                held_anchor = next((a for a in cert.checkpoint.anchors if a.market_id == mid), None)
+                if held_anchor is None:
+                    raise ValueError("market missing from checkpoint")
+                certified = (held_anchor.i_fund, held_anchor.roll_seconds, held_anchor.cycle)
+        cert_anchor = anchor if anchor is not None else held_anchor
+        if cycle is None and held_anchor is not None and held_anchor.cycle > self.cycle:
+            next_cycle = held_anchor.cycle
         if flags != SESSION_OPEN:
             if anchor is not None:
                 if cycle is not None and cycle != anchor.cycle:
                     raise ValueError("invalid contract cycle transition")
                 kept_cycle = anchor.cycle
+            elif held_anchor is not None:
+                handoff_held = (self.cycle == held_anchor.cycle + 1
+                                and held_anchor.roll_seconds == ROLL_SECONDS)
+                expected_cycle = self.cycle if handoff_held else held_anchor.cycle
+                if cycle is not None and cycle != expected_cycle:
+                    raise ValueError("invalid contract cycle transition")
+                kept_cycle = expected_cycle
             else:
                 if next_cycle != self.cycle:
                     raise ValueError("invalid contract cycle transition without certificate")
@@ -224,7 +251,9 @@ class MarketState:
             else:
                 next_pending_open = False
                 next_pending_dividend = self.pending_dividend and not sigma.terminal
-            return replace(self, leaf=replace(self.leaf, flags=flags), sigma=sigma,
+            kept_premium = self.premium_e8 if cert_anchor is None else cert_anchor.premium_e8
+            return replace(self, leaf=replace(self.leaf, flags=flags),
+                           premium_e8=kept_premium, sigma=sigma,
                            certified=certified, cycle=kept_cycle,
                            pending_open=next_pending_open,
                            pending_dividend=next_pending_dividend)

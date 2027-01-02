@@ -16,6 +16,7 @@ is in a log (`Journal`), and a restart publishes those same bytes rather than
 signing again. See doc/runbook.md, "The format-3 signer".
 """
 
+import concurrent.futures
 import contextlib
 import copy
 import fcntl
@@ -26,7 +27,7 @@ import stat
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 from . import attestation as A
@@ -35,18 +36,20 @@ from . import signer as S
 from . import watcher as W
 from .perp_beacon_pool import (ACTIVE, BATCHES, LEASED, ROTATING, SPENT, TAU_ROT, BeaconCoin,
                                BeaconPool, Lease, PoolExhausted, check_outpoint, check_program)
-from .perp_catalog import CATALOG, CRYPTO_24_7, descriptors
+from .perp_catalog import CATALOG, CRYPTO_24_7, ROLL_SECONDS, descriptors
 from .perp_coordinator import DEFAULT_MAX_DEVIATION_BPS, EquivocationDetector, QuorumCoordinator
-from .perp_feed import PRICE_FLOOR, MarketState, Sigma, futures_index, mark_price
-from .perp_format3 import (FEED_HALTED, SESSION_OPEN, AttestationV3, MarketLeaf, MarketTree,
-                           check_bytes, check_int, verify_proof)
-from .perp_quorum import (COMMITTEE_SIZE, Anchor, Checkpoint, CheckpointProposal, QuorumStepCert,
-                          check_step, committee_digest)
+from .perp_feed import (E8, PRICE_FLOOR, MarketState, Sigma, base_funding, futures_index,
+                        mark_price, roll_delta, round_half_away)
+from .perp_format3 import (FEED_HALTED, MIN_TIME, Q32, SESSION_OPEN, AttestationV3, MarketLeaf,
+                           MarketTree, check_bytes, check_int, verify_proof)
+from .perp_quorum import (COMMITTEE_SIZE, THRESHOLD, Anchor, Checkpoint, CheckpointProposal,
+                          QuorumStepCert, check_step, committee_digest)
 
 ConfigError = S.ConfigError
 
 CONFIG_KEYS = ("keyfile", "committee", "chain_id", "epoch", "seq_asset", "log", "beacon_log",
                "state", "source", "certs", "peers", "leader_timeout", "max_deviation_bps",
+               "max_premium_e8", "max_funding_rate_e8", "max_spread_bps",
                "beacon", "poll", "max_age", "timeout")
 SOURCE_KEYS = {"static": {"type", "markets"},
                "file": {"type", "path"},
@@ -561,6 +564,13 @@ def _first_state(descriptor, market, obs):
     return Priced(MarketState(descriptor.leaf(price, price, 0, 0)))
 
 
+def _certified_legs(cert, market_id, fallback):
+    if cert is None:
+        return fallback
+    anchor = next((a for a in cert.checkpoint.anchors if a.market_id == market_id), None)
+    return fallback if anchor is None else (anchor.f1, anchor.f2)
+
+
 def advance_market(prior, descriptor, obs, step, *, cert, quorum, flat_samples):
     """(Priced, None), or the prior leaf halted and the reason.
 
@@ -600,15 +610,23 @@ def advance_market(prior, descriptor, obs, step, *, cert, quorum, flat_samples):
                 raise ValueError("samples are the eleven marks before the closing one")
             fields["samples"] = tuple(zip(range(step - 55, step, 5), marks))
         state = base.state.advance(step, flags, **fields, **certified)
-        printed = market.roll_seconds and state.leaf.flags == SESSION_OPEN
-        return Priced(state, fields["futures"] if printed else base.legs), None
+        if market.roll_seconds:
+            if state.leaf.flags == SESSION_OPEN:
+                legs = fields["futures"]
+            else:
+                legs = _certified_legs(cert, descriptor.market_id, base.legs)
+        else:
+            legs = base.legs
+        return Priced(state, legs), None
     except (ValueError, TypeError, KeyError) as e:
         reason = f"{type(e).__name__}: {e}"
     if prior is None:
         raise RoundRefused(f"{market.symbol} has no price to start from ({reason})")
     flags = (prior.state.leaf.flags & SESSION_OPEN) | FEED_HALTED
+    held_legs = (_certified_legs(cert, descriptor.market_id, prior.legs)
+                 if market.roll_seconds else prior.legs)
     try:
-        return Priced(prior.state.advance(step, flags, **certified), prior.legs), reason
+        return Priced(prior.state.advance(step, flags, **certified), held_legs), reason
     except ValueError:
         return Priced(prior.state.advance(step, flags), prior.legs), reason
 
@@ -688,16 +706,23 @@ class PendingRound:
     cert_checkpoint: Checkpoint | None = None
     unusable: tuple[int, ...] = ()
     dividend_opens: tuple[int, ...] = ()
+    published_at: int | None = None
+    roll_targets: tuple[tuple[int, int, int], ...] = ()
 
     def dump(self):
-        return {"message": self.attestation.message().hex(),
-                "signature": self.attestation.signature.hex(),
-                "proposal": self.proposal.message().hex(),
-                "proposal_signature": self.proposal.signature.hex(),
-                "cert_checkpoint": (None if self.cert_checkpoint is None
-                                    else self.cert_checkpoint.message().hex()),
-                "unusable": list(self.unusable),
-                "dividend_opens": list(self.dividend_opens)}
+        out = {"message": self.attestation.message().hex(),
+               "signature": self.attestation.signature.hex(),
+               "proposal": self.proposal.message().hex(),
+               "proposal_signature": self.proposal.signature.hex(),
+               "cert_checkpoint": (None if self.cert_checkpoint is None
+                                   else self.cert_checkpoint.message().hex()),
+               "unusable": list(self.unusable),
+               "dividend_opens": list(self.dividend_opens)}
+        if self.published_at is not None:
+            out["published_at"] = self.published_at
+        if self.roll_targets:
+            out["roll_targets"] = [list(item) for item in self.roll_targets]
+        return out
 
     @classmethod
     def load(cls, d):
@@ -712,7 +737,20 @@ class PendingRound:
         dividend_opens = tuple(d.get("dividend_opens", ()))
         for mid in (*unusable, *dividend_opens):
             check_int("market_id", mid, 0, len(CATALOG) - 1)
-        return cls(att, prop, cert_cp, unusable, dividend_opens)
+        published_at = d.get("published_at")
+        if published_at is not None:
+            check_int("published_at", published_at, 0, 2**64 - 1)
+        roll_targets = []
+        for item in d.get("roll_targets", ()):
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                raise ValueError("malformed roll target")
+            mid, seconds, cycle = item
+            check_int("market_id", mid, 0, len(CATALOG) - 1)
+            check_int("roll_seconds", seconds, 0, CATALOG[mid].roll_seconds)
+            check_int("cycle", cycle, 0, 2**32 - 1)
+            roll_targets.append((mid, seconds, cycle))
+        return cls(att, prop, cert_cp, unusable, dividend_opens, published_at,
+                   tuple(roll_targets))
 
 
 @dataclass
@@ -727,6 +765,7 @@ class Core:
     voted_step: int = 0
     pending: PendingRound | None = None
     peer_seqs: dict = field(default_factory=dict)    # peer key -> (time, seq_no)
+    cert_step: int = 0
 
     def dump(self):
         out = {"seq_no": self.seq_no, "step": self.step, "voted_step": self.voted_step,
@@ -737,6 +776,8 @@ class Core:
             out["pending"] = self.pending.dump()
         if self.peer_seqs:
             out["peer_seqs"] = {k.hex(): list(v) for k, v in self.peer_seqs.items()}
+        if self.cert_step:
+            out["cert_step"] = self.cert_step
         return out
 
     @classmethod
@@ -745,6 +786,8 @@ class Core:
             check_int(name, d[name], 0, 2**64 - 1)
         voted_step = d.get("voted_step", d["step"])
         check_int("voted_step", voted_step, 0, d["step"])
+        cert_step = d.get("cert_step", 0)
+        check_int("cert_step", cert_step, 0, 2**32 - 1)
         pending_raw = d.get("pending")
         pending = None if pending_raw is None else PendingRound.load(pending_raw)
         if pending is not None and (voted_step == d["step"]
@@ -762,7 +805,7 @@ class Core:
         return cls(SavedPool.load(d["pool"]), d["seq_no"], d["step"],
                    {int(mid): Priced.load(p) for mid, p in d["markets"].items()},
                    {_unhex(frm): [_unhex(to) for to in tos] for frm, tos in d["moves"].items()},
-                   d["events"], voted_step, pending, peer_seqs)
+                   d["events"], voted_step, pending, peer_seqs, cert_step)
 
 
 # ---------------------------------------------------------------- the signer
@@ -842,6 +885,15 @@ class PerpSigner:
         try:
             self.max_deviation_bps = cfg.get("max_deviation_bps", DEFAULT_MAX_DEVIATION_BPS)
             check_int("max_deviation_bps", self.max_deviation_bps, 0, 5000)
+            self.max_premium_e8 = cfg.get("max_premium_e8")
+            if self.max_premium_e8 is not None:
+                check_int("max_premium_e8", self.max_premium_e8, 0, 2_000_000)
+            self.max_funding_rate_e8 = cfg.get("max_funding_rate_e8")
+            if self.max_funding_rate_e8 is not None:
+                check_int("max_funding_rate_e8", self.max_funding_rate_e8, 0, 100_000)
+            self.max_spread_bps = cfg.get("max_spread_bps")
+            if self.max_spread_bps is not None:
+                check_int("max_spread_bps", self.max_spread_bps, 0, 5000)
         except ValueError as e:
             raise ConfigError(f"signer config: {e}") from None
         self.source = source or build_source(cfg["source"], self.timeout)
@@ -858,6 +910,16 @@ class PerpSigner:
         self._stale = True                           # `core` may not be what the disk has
         self.errors = {}
         self._said = {}
+        self._reset_peer_cache()
+
+    def _reset_peer_cache(self):
+        self._detector = EquivocationDetector(self.committee)
+        self._equivocators = set()
+        self._cache_step = 0
+        self._verified_roots = {}
+        self._verified_openings = {}
+        self._verified_proposals = {}
+        self._verified_votes = {}
 
     def __repr__(self):
         return f"PerpSigner({self.key.hex()})"
@@ -905,6 +967,7 @@ class PerpSigner:
                 raise JournalError(f"{self.journal.path} belongs to another key, chain or SEQ asset")
             self._mark()
             self.journal.flush()
+        self._reset_peer_cache()
         self.core, self._stale = core, False
 
     def _mark(self):
@@ -924,7 +987,8 @@ class PerpSigner:
         core = Core.load(new["core"])
         last = Core(None) if old is None else Core.load(old["core"])
         rounds = [json.loads(line) for line in lines["rounds"].splitlines()]
-        if len(rounds) > 1 or core.events < last.events or core.voted_step < last.voted_step:
+        if (len(rounds) > 1 or core.events < last.events or core.voted_step < last.voted_step
+                or core.cert_step < last.cert_step):
             raise ValueError("it is not one tick later")
         if not rounds:
             if (core.seq_no, core.step, core.voted_step) != (last.seq_no, last.step, last.voted_step):
@@ -1101,104 +1165,220 @@ class PerpSigner:
         return step, markets
 
     def _certificate(self, step, errors):
-        """The valid certificate of the minute before `step`, or None to hold."""
+        """Newest valid certificate at or before `step - 60`, or None to hold."""
         if not self.certs:
             return None
         try:
-            for d in reversed(W.fetch(self.certs, self.timeout, max_bytes=CERTS_TAIL_BYTES)):
-                if d.get("step") != step - 60:
-                    continue
-                cert = QuorumStepCert.decode(_unhex(d.get("cert")))
-                if cert.verify(self.committee, chain_id=self.chain_id, epoch=self.epoch,
-                               step=step - 60, market_ids=MARKET_IDS):
-                    return cert
+            rows = W.fetch(self.certs, self.timeout, max_bytes=CERTS_TAIL_BYTES)
         except FileNotFoundError:
             return None
         except Exception as e:                       # noqa: BLE001 - a bad certificate means hold
             errors["certs"] = f"{type(e).__name__}: {e}"
+            return None
+        candidates = sorted(
+            (d for d in reversed(rows)
+             if type(d.get("step")) is int and MIN_TIME <= d["step"] <= step - 60
+             and d["step"] % 60 == 0),
+            key=lambda d: d["step"],
+            reverse=True,
+        )
+        bad = None
+        for d in candidates:
+            try:
+                cert = QuorumStepCert.decode(_unhex(d.get("cert")))
+                if cert.verify(self.committee, chain_id=self.chain_id, epoch=self.epoch,
+                               step=d["step"], market_ids=MARKET_IDS):
+                    if bad is not None:
+                        errors["certs"] = bad
+                    return cert
+            except Exception as e:                   # noqa: BLE001
+                if bad is None:
+                    bad = f"{type(e).__name__}: {e}"
+        if bad is not None:
+            errors["certs"] = bad
         return None
 
     def _read_peer_records(self, errors):
+        if not self.peers:
+            return []
+        deadline = time.monotonic() + self.timeout
+
+        def read_one(peer):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"{peer} exceeded {self.timeout:g}s")
+            if not peer.startswith(("http://", "https://")):
+                if not stat.S_ISREG(os.stat(peer).st_mode):
+                    raise ValueError(f"{peer} is not a regular file")
+            return W.fetch(peer, rem, max_bytes=PEERS_TAIL_BYTES)
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(self.peers))
+        futures = [(peer, pool.submit(read_one, peer)) for peer in self.peers]
+        concurrent.futures.wait([fut for _, fut in futures],
+                                timeout=max(0.0, deadline - time.monotonic()))
         found = []
-        for peer in self.peers or ():
+        any_pending = False
+        for peer, fut in futures:
+            if not fut.done():
+                any_pending = True
+                fut.cancel()
+                errors[f"peer {peer}"] = f"TimeoutError: {peer} exceeded {self.timeout:g}s"
+                continue
             try:
-                if not peer.startswith(("http://", "https://")):
-                    if not stat.S_ISREG(os.stat(peer).st_mode):
-                        raise ValueError(f"{peer} is not a regular file")
-                found.extend(W.fetch(peer, self.timeout, max_bytes=PEERS_TAIL_BYTES))
+                found.extend(fut.result())
             except FileNotFoundError:
                 continue
             except Exception as e:                   # noqa: BLE001 - peer failure is isolated
                 errors[f"peer {peer}"] = f"{type(e).__name__}: {e}"
+        pool.shutdown(wait=not any_pending, cancel_futures=True)
         return found
 
-    def _choose_proposal(self, core, step, now, errors, *, own, cert_cp, unusable, dividend_opens):
+    def _advance_peer_cache(self, step):
+        if step <= self._cache_step:
+            return
+        cutoff = max(0, step - 120)
+        self._detector.forget_before(cutoff)
+        self._verified_roots = {k: att for k, att in self._verified_roots.items()
+                                if att.time >= cutoff}
+        self._verified_openings.clear()
+        self._verified_proposals.clear()
+        self._verified_votes.clear()
+        self._cache_step = step
+
+    def _choose_proposal(self, core, step, now, errors, *, own, cert_cp, unusable, dividend_opens,
+                         published_at=None, first_pass=False, local_anchors=None):
         """Select and verify the deterministic slot leader's (or unlocked fallback's) proposal."""
-        max_rank = min(COMMITTEE_SIZE - 1, max(0, int((now - step) // self.leader_timeout)))
-        detector = EquivocationDetector(self.committee)
-        equivocators = set()
+        self._advance_peer_cache(step)
+        if first_pass:
+            max_rank = 0
+        else:
+            origin = step if published_at is None else published_at
+            elapsed = max(0, now - origin)
+            max_rank = min(COMMITTEE_SIZE - 1, int(elapsed // self.leader_timeout))
         prior_seq = {k: seq for k, (t, seq) in core.peer_seqs.items() if t < step}
         seen_roots = {k: [(t, seq)] for k, (t, seq) in core.peer_seqs.items()}
         roots_at_step = {}
         proposals_at_step = {}
         votes_at_step = {}
         committee_hash = committee_digest(self.committee)
+        committee_set = frozenset(self.committee)
         own_prop, own_att, own_openings = own
         if (own_prop.checkpoint.epoch == self.epoch
                 and own_prop.checkpoint.committee_hash == committee_hash):
-            detector.observe_root(own_att)
-            detector.observe_proposal(own_prop)
+            ev_r = self._detector.observe_root(own_att)
+            if ev_r is not None:
+                self._equivocators.add(ev_r.key)
+            self._verified_roots[own_att.message(), own_att.signature] = own_att
+            self._verified_openings[step, own_att.markets_root] = own_openings
+            ev_p = self._detector.observe_proposal(own_prop)
+            if ev_p is not None:
+                self._equivocators.add(ev_p.key)
+            self._verified_proposals[own_prop.message(), own_prop.signature] = own_prop
             roots_at_step[self.key] = (own_att, own_openings)
             proposals_at_step[self.key] = own_prop
             seen_roots.setdefault(self.key, []).append((own_att.time, own_att.seq_no))
+        bad_root_raw = set()
+        bad_prop_raw = set()
+        bad_vote_raw = set()
         for d in self._read_peer_records(errors):
             if "message" in d:
+                att = None
                 try:
-                    att = root_of(d)
-                    ev = detector.observe_root(att)
+                    raw_pair = (_unhex(d.get("message")), _unhex(d.get("signature")))
                 except (ValueError, TypeError):
-                    att, ev = None, None
-                if ev is not None:
-                    equivocators.add(ev.key)
+                    raw_pair = None
+                if raw_pair is not None and raw_pair not in bad_root_raw:
+                    att = self._verified_roots.get(raw_pair)
+                    if att is None:
+                        try:
+                            cand = AttestationV3.decode(*raw_pair)
+                            prev_t = core.peer_seqs.get(cand.key, (0, -1))[0]
+                            if (cand.key in committee_set
+                                    and not (cand.time < step - 60 and prev_t and cand.time < prev_t)):
+                                ev = self._detector.observe_root(cand)
+                                if ev is not None:
+                                    self._equivocators.add(ev.key)
+                                self._verified_roots[raw_pair] = cand
+                                att = cand
+                            else:
+                                bad_root_raw.add(raw_pair)
+                        except (ValueError, TypeError):
+                            bad_root_raw.add(raw_pair)
                 if att is not None:
                     seen_roots.setdefault(att.key, []).append((att.time, att.seq_no))
                     if att.time < step:
                         prior_seq[att.key] = max(prior_seq.get(att.key, -1), att.seq_no)
                     elif att.time == step and att.key not in roots_at_step:
-                        try:
-                            openings = openings_of(d)
-                            if set(openings) == set(MARKET_IDS) and all(
-                                    openings[desc.market_id][0].matches(desc)
-                                    and verify_proof(*openings[desc.market_id], att.markets_root)
-                                    for desc in self.descriptors):
-                                roots_at_step[att.key] = (att, openings)
-                        except (ValueError, TypeError):
-                            pass
+                        openings = self._verified_openings.get((step, att.markets_root))
+                        if openings is None and "openings" in d:
+                            try:
+                                cand_open = openings_of(d)
+                                if set(cand_open) == set(MARKET_IDS) and all(
+                                        cand_open[desc.market_id][0].matches(desc)
+                                        and verify_proof(*cand_open[desc.market_id], att.markets_root)
+                                        for desc in self.descriptors):
+                                    self._verified_openings[step, att.markets_root] = cand_open
+                                    openings = cand_open
+                            except (ValueError, TypeError):
+                                openings = None
+                        if openings is not None:
+                            roots_at_step[att.key] = (att, openings)
             if "proposal" in d:
+                prop = None
                 try:
-                    prop = proposal_of(d)
-                    ev = detector.observe_proposal(prop)
+                    raw_prop = (_unhex(d.get("proposal")), _unhex(d.get("proposal_signature")))
                 except (ValueError, TypeError):
-                    prop, ev = None, None
-                if ev is not None:
-                    equivocators.add(ev.key)
+                    raw_prop = None
+                if raw_prop is not None and raw_prop not in bad_prop_raw:
+                    prop = self._verified_proposals.get(raw_prop)
+                    if prop is None:
+                        try:
+                            cand_prop = CheckpointProposal.decode(*raw_prop)
+                            if (cand_prop.proposer in committee_set
+                                    and cand_prop.checkpoint.step == step):
+                                ev = self._detector.observe_proposal(cand_prop)
+                                if ev is not None:
+                                    self._equivocators.add(ev.key)
+                                self._verified_proposals[raw_prop] = cand_prop
+                                prop = cand_prop
+                            else:
+                                bad_prop_raw.add(raw_prop)
+                        except (ValueError, TypeError):
+                            bad_prop_raw.add(raw_prop)
                 if prop is not None and (
                         (prop.checkpoint.chain_id, prop.checkpoint.committee_hash,
                          prop.checkpoint.epoch, prop.checkpoint.step)
                         == (self.chain_id, committee_hash, self.epoch, step)):
                     proposals_at_step.setdefault(prop.proposer, prop)
             if "checkpoint" in d:
+                cached_vote = None
                 try:
-                    cp, vote = vote_of(d)
-                    ev = detector.observe_vote(cp, vote)
+                    raw_vote = (_unhex(d.get("checkpoint")), _unhex(d.get("key")),
+                                _unhex(d.get("vote")))
                 except (ValueError, TypeError):
-                    cp, vote, ev = None, None, None
-                if ev is not None:
-                    equivocators.add(ev.key)
-                if cp is not None and (
-                        (cp.chain_id, cp.committee_hash, cp.epoch, cp.step)
-                        == (self.chain_id, committee_hash, self.epoch, step)):
-                    votes_at_step.setdefault(vote[0], (cp, vote))
+                    raw_vote = None
+                if raw_vote is not None and raw_vote not in bad_vote_raw:
+                    cached_vote = self._verified_votes.get(raw_vote)
+                    if cached_vote is None:
+                        try:
+                            cand_cp = Checkpoint.decode(raw_vote[0])
+                            cand_vote = (raw_vote[1], raw_vote[2])
+                            if cand_vote[0] in committee_set and cand_cp.step == step:
+                                ev = self._detector.observe_vote(cand_cp, cand_vote)
+                                if ev is not None:
+                                    self._equivocators.add(ev.key)
+                                cached_vote = (cand_cp, cand_vote)
+                                self._verified_votes[raw_vote] = cached_vote
+                            else:
+                                bad_vote_raw.add(raw_vote)
+                        except (ValueError, TypeError):
+                            bad_vote_raw.add(raw_vote)
+                if cached_vote is not None:
+                    cp, vote = cached_vote
+                    if ((cp.chain_id, cp.committee_hash, cp.epoch, cp.step)
+                            == (self.chain_id, committee_hash, self.epoch, step)):
+                        votes_at_step.setdefault(vote[0], (cp, vote))
+        equivocators = set(self._equivocators)
         for key, pairs in seen_roots.items():
             ordered = sorted(set(pairs))
             if any(t1 == t2 or s1 >= s2 for (t1, s1), (t2, s2) in zip(ordered, ordered[1:])):
@@ -1206,21 +1386,29 @@ class PerpSigner:
         coordinator = QuorumCoordinator(self.committee, self.descriptors, chain_id=self.chain_id,
                                         epoch=self.epoch)
         coordinator.begin_step(step)
+        vote_tally = {}
         for voter_key, (cp, vote) in votes_at_step.items():
             if voter_key not in equivocators:
                 with contextlib.suppress(ValueError):
                     coordinator.submit_vote(cp, vote)
+                    vote_tally[cp] = vote_tally.get(cp, 0) + 1
         local_leaves = {mid: core.markets[mid].state.leaf for mid in MARKET_IDS}
-        local_anchors = {mid: core.markets[mid].anchor() for mid in MARKET_IDS}
+        if local_anchors is None:
+            local_anchors = {mid: core.markets[mid].anchor() for mid in MARKET_IDS}
+        honest_floor = COMMITTEE_SIZE - THRESHOLD
         rejections = []
         accepted_seqs = {}
-        for rank in range(max_rank + 1):
+        for rank in range(COMMITTEE_SIZE):
             index = coordinator.leader(rank)
             key = self.committee[index - 1]
+            prop = proposals_at_step.get(key)
+            coalesce_hint = (prop is not None
+                             and vote_tally.get(prop.checkpoint, 0) > honest_floor)
+            if rank > max_rank and not coalesce_hint:
+                continue
             if key in equivocators:
                 rejections.append(f"signer {index} equivocated")
                 continue
-            prop = proposals_at_step.get(key)
             root_entry = roots_at_step.get(key)
             if prop is None and root_entry is None:
                 continue
@@ -1234,6 +1422,9 @@ class PerpSigner:
                     local_leaves=local_leaves, local_anchors=local_anchors,
                     cert=cert_cp, last_seq_no=prior_seq.get(key),
                     max_deviation_bps=self.max_deviation_bps,
+                    max_premium_e8=self.max_premium_e8,
+                    max_funding_rate_e8=self.max_funding_rate_e8,
+                    max_spread_bps=self.max_spread_bps,
                     unusable=unusable, dividend_opens=dividend_opens,
                 )
                 accepted_seqs[key] = (att.time, att.seq_no)
@@ -1250,46 +1441,107 @@ class PerpSigner:
             errors["proposal"] = "; ".join(rejections)
         return None
 
-    def _round(self, core, now, errors):
-        """Sign the source's minute into `core` and return the log line, or None."""
-        found = None
-        if self.peers is not None and core.pending is not None and core.voted_step < core.step:
-            if not self.max_age or now - core.step <= self.max_age:
-                vote_errors = {}
-                own_leaves = [core.markets[mid].state.leaf for mid in MARKET_IDS]
-                own_tree = MarketTree(own_leaves)
-                own_openings = {leaf.market_id: (leaf, own_tree.proof(leaf.market_id))
-                                for leaf in own_leaves}
-                chosen = self._choose_proposal(
-                    core, core.step, now, vote_errors,
-                    own=(core.pending.proposal, core.pending.attestation, own_openings),
-                    cert_cp=core.pending.cert_checkpoint,
-                    unusable=core.pending.unusable,
-                    dividend_opens=core.pending.dividend_opens,
-                )
-                if chosen is not None:
-                    vote = chosen.checkpoint.sign(self._secret, os.urandom(32))
-                    core.voted_step = core.step
-                    core.pending = None
-                    return compact_json(vote_record(chosen.checkpoint, vote))
-                try:
-                    found = self._snapshot(now, core.step)
-                except RoundRefused:
-                    errors.update(vote_errors)
-                    raise
-                if found is None:
-                    errors.update(vote_errors)
-                    return None
-        if found is None:
-            found = self._snapshot(now, core.step)
+    def _refreshed_local_anchors(self, core, pending, cert_cp):
+        """Reconcile local verification anchors when `cert_checkpoint` refreshes in Phase 2."""
+        anchors = {mid: core.markets[mid].anchor() for mid in MARKET_IDS}
+        if cert_cp is None:
+            return anchors
+        prev_by_id = {a.market_id: a for a in cert_cp.anchors}
+        roll_map = {mid: (sec, cyc) for mid, sec, cyc in pending.roll_targets}
+        div_set = frozenset(pending.dividend_opens)
+        accrues = cert_cp.step == core.step - 60
+        for mid in MARKET_IDS:
+            priced = core.markets[mid]
+            leaf = priced.state.leaf
+            prev_a = prev_by_id[mid]
+            if leaf.flags != SESSION_OPEN:
+                anchors[mid] = prev_a
+                continue
+            cur = anchors[mid]
+            if accrues:
+                if mid in roll_map:
+                    sec, cyc = roll_map[mid]
+                    with contextlib.suppress(ValueError):
+                        dr = roll_delta(prev_a, sec, cycle=cyc)
+                        idx = futures_index(*priced.legs, sec)
+                        fund = prev_a.i_fund + base_funding(idx, cur.premium_e8) + dr * Q32
+                        anchors[mid] = replace(cur, i_fund=fund, roll_seconds=sec, cycle=cyc)
+                elif mid not in div_set:
+                    cp_e8 = min(2_000_000, max(-2_000_000, cur.premium_e8))
+                    idx = max(1, round_half_away(leaf.mark * E8, E8 + cp_e8))
+                    fund = prev_a.i_fund + base_funding(idx, cur.premium_e8)
+                    anchors[mid] = replace(cur, i_fund=fund)
+            else:
+                sec, cyc = prev_a.roll_seconds, prev_a.cycle
+                if (CATALOG[mid].roll_seconds and priced.state.cycle == prev_a.cycle + 1
+                        and prev_a.roll_seconds == ROLL_SECONDS):
+                    sec, cyc = 0, prev_a.cycle + 1
+                fund = cur.i_fund if mid in div_set else prev_a.i_fund
+                anchors[mid] = replace(cur, i_fund=fund, roll_seconds=sec, cycle=cyc)
+        return anchors
+
+    def _vote_pending(self, core, now, errors, *, first_pass):
+        """Run Phase 2 on `core.pending`; return (vote_line or None, pending_changed)."""
+        pending = core.pending
+        if pending is None or core.voted_step >= core.step:
+            return None, False
+        if self.max_age and now - core.step > self.max_age:
+            return None, False
+        pending_changed = False
+        refreshed = (None if (pending.cert_checkpoint is not None
+                              and pending.cert_checkpoint.step == core.step - 60)
+                     else self._certificate(core.step, errors))
+        if refreshed is not None:
+            new_cp = refreshed.checkpoint
+            old_cp = pending.cert_checkpoint
+            if old_cp is None or new_cp.step > old_cp.step:
+                pending = replace(pending, cert_checkpoint=new_cp)
+                core.pending = pending
+                pending_changed = True
+                if new_cp.step > core.cert_step:
+                    core.cert_step = new_cp.step
+                    for a in new_cp.anchors:
+                        p = core.markets.get(a.market_id)
+                        if p is not None:
+                            core.markets[a.market_id] = replace(
+                                p, state=replace(p.state,
+                                                 certified=(a.i_fund, a.roll_seconds, a.cycle)))
+        own_leaves = [core.markets[mid].state.leaf for mid in MARKET_IDS]
+        own_tree = MarketTree(own_leaves)
+        own_openings = {leaf.market_id: (leaf, own_tree.proof(leaf.market_id))
+                        for leaf in own_leaves}
+        local_anchors = self._refreshed_local_anchors(core, pending, pending.cert_checkpoint)
+        chosen = self._choose_proposal(
+            core, core.step, now, errors,
+            own=(pending.proposal, pending.attestation, own_openings),
+            cert_cp=pending.cert_checkpoint,
+            unusable=pending.unusable,
+            dividend_opens=pending.dividend_opens,
+            published_at=pending.published_at,
+            first_pass=first_pass,
+            local_anchors=local_anchors,
+        )
+        if chosen is None:
+            return None, pending_changed
+        vote = chosen.checkpoint.sign(self._secret, os.urandom(32))
+        core.voted_step = core.step
+        core.pending = None
+        return compact_json(vote_record(chosen.checkpoint, vote)), True
+
+    def _phase1(self, core, now, errors):
+        """Sign Phase 1 (or the full standalone round) into `core`, before any peer reads."""
+        found = self._snapshot(now, core.step)
         if found is None:
             return None
         step, observed = found
         cert = self._certificate(step, errors)
+        if cert is not None and cert.checkpoint.step < core.cert_step:
+            cert = None
         quorum = dict(committee=self.committee, chain_id=self.chain_id, epoch=self.epoch,
                       market_ids=MARKET_IDS)
         unusable = []
         dividend_opens = []
+        roll_targets = []
         for descriptor, market in zip(self.descriptors, CATALOG):
             mid = market.market_id
             prior = core.markets.get(mid)
@@ -1301,12 +1553,22 @@ class PerpSigner:
             if reason is not None:
                 errors[market.symbol] = f"unusable observation: {reason}"
                 unusable.append(mid)
-            elif (priced.state.leaf.flags == SESSION_OPEN
-                  and ((isinstance(obs, dict) and obs.get("dividend") is not None)
-                       or (prior is not None and prior.state.pending_dividend))):
-                dividend_opens.append(mid)
+            else:
+                if (priced.state.leaf.flags == SESSION_OPEN
+                        and ((isinstance(obs, dict) and obs.get("dividend") is not None)
+                             or (prior is not None and prior.state.pending_dividend))):
+                    dividend_opens.append(mid)
+                if (market.roll_seconds and priced.state.leaf.flags == SESSION_OPEN
+                        and isinstance(obs, dict)):
+                    raw_sec = obs.get("open_seconds", priced.state.roll_seconds)
+                    raw_cyc = obs.get("cycle", priced.state.cycle)
+                    if type(raw_sec) is int and type(raw_cyc) is int and 0 <= raw_cyc < 2**32:
+                        clamped = min(ROLL_SECONDS, max(0, raw_sec))
+                        roll_targets.append((mid, clamped, raw_cyc))
         if len(unusable) == len(CATALOG):
             raise RoundRefused("the snapshot has no usable observation of any market")
+        if cert is not None and cert.checkpoint.step > core.cert_step:
+            core.cert_step = cert.checkpoint.step
         coin = core.pool.reserve(now)
         core.seq_no += 1
         core.step = step
@@ -1324,21 +1586,10 @@ class PerpSigner:
             return compact_json(round_record(attestation, leaves, checkpoint, vote, coin))
         proposal = CheckpointProposal(self.key, tree.root, core.seq_no,
                                       checkpoint).sign(self._secret, os.urandom(32))
-        openings = {leaf.market_id: (leaf, tree.proof(leaf.market_id)) for leaf in leaves}
         cert_cp = None if cert is None else cert.checkpoint
-        unusable_t, div_t = tuple(unusable), tuple(dividend_opens)
-        chosen = self._choose_proposal(
-            core, step, now, errors,
-            own=(proposal, attestation, openings),
-            cert_cp=cert_cp, unusable=unusable_t, dividend_opens=div_t,
-        )
-        if chosen is not None:
-            vote = chosen.checkpoint.sign(self._secret, os.urandom(32))
-            core.voted_step = step
-            core.pending = None
-            return compact_json(proposal_record(attestation, leaves, proposal, coin,
-                                                checkpoint=chosen.checkpoint, vote=vote))
-        core.pending = PendingRound(attestation, proposal, cert_cp, unusable_t, div_t)
+        core.pending = PendingRound(attestation, proposal, cert_cp, tuple(unusable),
+                                    tuple(dividend_opens), published_at=now,
+                                    roll_targets=tuple(roll_targets))
         return compact_json(proposal_record(attestation, leaves, proposal, coin))
 
     def tick(self):
@@ -1361,26 +1612,72 @@ class PerpSigner:
         core = copy.deepcopy(self.core)
         lines = {"rounds": [], "beacon": []}
         changed, blocked = self._read_events(core, now)
+        phase1_signed = False
+        voted_now = False
         if blocked:
             errors["events"] = blocked               # a coin it names may be the one to sign
         else:
             lines["beacon"] = self._rotate(core, now)
-            trial = copy.deepcopy(core)              # a refused round must not undo the above
-            try:
-                line = self._round(trial, now, errors)
-                if line is not None:
-                    lines["rounds"].append(line)
+            if (self.peers is not None and core.pending is not None
+                    and core.voted_step < core.step):
+                trial = copy.deepcopy(core)
+                vote_errors = {}
+                vote_line, pending_changed = self._vote_pending(
+                    trial, now, vote_errors, first_pass=False)
+                if vote_line is not None:
+                    lines["rounds"].append(vote_line)
                     core = trial
-            except (RoundRefused, PoolExhausted) as e:
-                errors["round"] = str(e)
+                    voted_now = True
+                    errors.update(vote_errors)
+                else:
+                    if pending_changed:
+                        core = trial
+                        changed = True
+                    trial2 = copy.deepcopy(core)
+                    try:
+                        p1_line = self._phase1(trial2, now, errors)
+                    except (RoundRefused, PoolExhausted) as e:
+                        errors.update(vote_errors)
+                        errors["round"] = str(e)
+                        p1_line = None
+                    if p1_line is None:
+                        if "round" not in errors:
+                            errors.update(vote_errors)
+                    else:
+                        lines["rounds"].append(p1_line)
+                        core = trial2
+                        phase1_signed = True
+            else:
+                trial = copy.deepcopy(core)
+                try:
+                    p1_line = self._phase1(trial, now, errors)
+                    if p1_line is not None:
+                        lines["rounds"].append(p1_line)
+                        core = trial
+                        phase1_signed = True
+                except (RoundRefused, PoolExhausted) as e:
+                    errors["round"] = str(e)
         if changed or lines["rounds"] or lines["beacon"]:
             core.pool.prune(core.moves)
             self.journal.commit({"bound": self._bound(), "core": core.dump()}, lines)
             self.core = core
             self._mark()
             self.journal.flush()
+        if phase1_signed and self.peers is not None and self.core.pending is not None:
+            now2 = int(self.clock())
+            trial_v = copy.deepcopy(self.core)
+            vote_line, pending_changed = self._vote_pending(
+                trial_v, now2, errors, first_pass=True)
+            if vote_line is not None or pending_changed:
+                v_lines = {"rounds": [vote_line] if vote_line is not None else [], "beacon": []}
+                self.journal.commit({"bound": self._bound(), "core": trial_v.dump()}, v_lines)
+                self.core = trial_v
+                self._mark()
+                self.journal.flush()
+                if vote_line is not None:
+                    voted_now = True
         self._report(errors)
-        return len(lines["rounds"])
+        return 1 if (phase1_signed or voted_now) else 0
 
     def _report(self, errors):
         """Say each change once."""

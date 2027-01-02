@@ -293,7 +293,8 @@ output has `signed` and `errors`.
 | `beacon` | required | the beacon pool (below) |
 | `certs` | none | the watcher's `perp-certs.log`, a path or a URL. Without it funding never accrues and a futures roll never advances |
 | `peers` | none | the signers' `perp-rounds.log` paths or URLs for the shared checkpoint-proposal step before vote signing |
-| `leader_timeout`, `max_deviation_bps` | 15, 100 | seconds before rotating to the next deterministic slot leader, and the largest basis-point spread accepted on a peer proposal |
+| `leader_timeout`, `max_deviation_bps` | 15, 100 | seconds after publishing this signer's own proposal before rotating to the next deterministic slot leader, and the largest basis-point mark/TWAP/leg deviation accepted on a peer proposal |
+| `max_premium_e8`, `max_funding_rate_e8`, `max_spread_bps` | 25000, 15000, 20 | tight tolerances on proposed premium (`10^-8`), hourly funding rate (`10^-8`), and futures `F2 - F1` spread (bps), capped by `max_deviation_bps` |
 | `log`, `beacon_log` | `perp-rounds.log`, `perp-beacon.log` beside the key | what to publish |
 | `state` | `log` with `.state` added | back it up with the key, and never restore an old copy |
 | `poll`, `max_age`, `timeout` | 5, 120, 10 | seconds: between passes, the oldest minute to sign (0 for any), and for one read. A source that stops is reported once its minute is older than `max_age` |
@@ -393,7 +394,7 @@ nothing.
 | `perp-certs.log` | each `QuorumStepCert`. Publish it: the signers' `certs` reads it |
 | `perp-conflicts.log` | two signed messages that conflict, and whether the bond covers them |
 | `perp-slashes.log` | a slash transaction for each bonded coin of a faulty signer |
-| `perp-evidence.log.N` | every signed message, or those of the last `retain_days`; about 35 MB a day |
+| `perp-evidence.log.N` | every signed message, or those of the last `retain_days`; about 65 MB a day with proposals (35 MB without) |
 
 Never move or cut these files: the watcher refuses to go on when one is shorter
 than its state says.

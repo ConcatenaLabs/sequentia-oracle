@@ -513,6 +513,19 @@ strictly ascending pubkeys. Verification checks every vote against the
 pinned seven-key committee, `chain_id`, `committee_hash`, expected epoch,
 exact market list, and previous UTC minute.
 
+Before casting a vote, signers publish a domain-separated
+`CheckpointProposal` signed with BIP340 over the tagged hash under
+`PROPOSAL_TAG = "Sequentia/oracle/perp-proposal"`:
+
+    proposer:32 || markets_root:32 || seq_no:u64 || checkpoint
+
+`proposer`, `markets_root` and `seq_no` bind the proposal to the signer's
+Format 3 root for that minute. Peers verify the root, all 25 Merkle
+openings, certified funding and roll progression, and local price,
+spread, premium and funding bounds before casting their single
+`Sequentia/oracle/perp-qc` vote for the deterministic slot leader's (or
+unlocked fallback leader's) checkpoint.
+
 ### Pricing and freeze
 
 `perp_feed.MarketState.advance` takes the first eleven five-second marks

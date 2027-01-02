@@ -380,10 +380,12 @@ class EvidenceIndex(EquivocationDetector):
         self.fresh = []
 
     def _observe(self, kind, key, message, signature):
-        if (kind, key, message) in self._messages:
+        cached = self._messages.get((kind, key, message))
+        if cached is not None and cached[1] == signature:
             return None
         found = super()._observe(kind, key, message, signature)
-        self.fresh.append((kind, key, self._messages[kind, key, message][0], message, signature))
+        if cached is None:
+            self.fresh.append((kind, key, self._messages[kind, key, message][0], message, signature))
         return found
 
     def restore(self, rows, cutoff):

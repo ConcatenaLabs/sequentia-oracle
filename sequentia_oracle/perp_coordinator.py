@@ -8,9 +8,9 @@ Neither class holds a key. Signer indices run from 1 to 7 in committee order.
 from dataclasses import dataclass
 
 from . import attestation as A
-from .perp_catalog import CATALOG, CRYPTO_24_7
-from .perp_feed import (E8, PRICE_FLOOR, base_funding, futures_index, mark_price, roll_delta,
-                        round_half_away)
+from .perp_catalog import CATALOG, CRYPTO_24_7, ROLL_SECONDS
+from .perp_feed import (E8, PRICE_FLOOR, base_funding, funding_rate, futures_index, mark_price,
+                        roll_delta, round_half_away)
 from .perp_format3 import (FEED_HALTED, MAX_PRICE, Q32, SESSION_OPEN, AttestationV3, MarketLeaf,
                            check_bytes, check_int, check_key, median_leaf, verify_proof)
 from .perp_quorum import (COMMITTEE_SIZE, THRESHOLD, Anchor, Checkpoint, CheckpointProposal,
@@ -19,6 +19,9 @@ from .perp_quorum import (COMMITTEE_SIZE, THRESHOLD, Anchor, Checkpoint, Checkpo
 
 DELTA_SYNC = 120
 DEFAULT_MAX_DEVIATION_BPS = 100
+DEFAULT_MAX_PREMIUM_E8 = 25_000
+DEFAULT_MAX_FUNDING_RATE_E8 = 15_000
+DEFAULT_MAX_SPREAD_BPS = 20
 
 
 def _check_bps(name, market_id, value, reference, max_bps):
@@ -28,14 +31,30 @@ def _check_bps(name, market_id, value, reference, max_bps):
 
 def verify_proposal(proposal, attestation, openings, *, committee, descriptors, chain_id, epoch,
                     step, local_leaves=None, local_anchors=None, cert=None, last_seq_no=None,
-                    beacon=None, max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS, unusable=(),
-                    dividend_opens=()):
+                    beacon=None, max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS,
+                    max_premium_e8=None, max_funding_rate_e8=None, max_spread_bps=None,
+                    unusable=(), dividend_opens=()):
     """Verify a CheckpointProposal, its Format 3 root and openings, and local bounds."""
     if not isinstance(proposal, CheckpointProposal):
         raise ValueError("expected a checkpoint proposal")
     if not isinstance(attestation, AttestationV3):
         raise ValueError("expected a format-3 attestation")
     check_int("max_deviation_bps", max_deviation_bps, 0, 5000)
+    if max_premium_e8 is None:
+        eff_premium_e8 = min(DEFAULT_MAX_PREMIUM_E8, max_deviation_bps * 10_000)
+    else:
+        check_int("max_premium_e8", max_premium_e8, 0, 2_000_000)
+        eff_premium_e8 = max_premium_e8
+    if max_funding_rate_e8 is None:
+        eff_funding_rate_e8 = min(DEFAULT_MAX_FUNDING_RATE_E8, max_deviation_bps * 10_000)
+    else:
+        check_int("max_funding_rate_e8", max_funding_rate_e8, 0, 100_000)
+        eff_funding_rate_e8 = max_funding_rate_e8
+    if max_spread_bps is None:
+        eff_spread_bps = min(DEFAULT_MAX_SPREAD_BPS, max_deviation_bps)
+    else:
+        check_int("max_spread_bps", max_spread_bps, 0, 5000)
+        eff_spread_bps = max_spread_bps
     descriptors = tuple(descriptors)
     market_ids = tuple(d.market_id for d in descriptors)
     if not market_ids or any(a >= b for a, b in zip(market_ids, market_ids[1:])):
@@ -63,18 +82,30 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                 or not verify_proof(*opening, attestation.markets_root)):
             raise ValueError(f"invalid opening for market {descriptor.market_id}")
         leaves_by_id[descriptor.market_id] = opening[0]
+    accrues = False
     if cert is None:
         prev_anchors = None
     elif isinstance(cert, QuorumStepCert):
-        prev_anchors = {mid: cert.anchor_for(mid, committee=committee, chain_id=chain_id,
-                                             epoch=epoch, next_step=step, market_ids=market_ids)
-                        for mid in market_ids}
+        cert_step = getattr(getattr(cert, "checkpoint", None), "step", None)
+        if type(cert_step) is not int or cert_step > step - 60:
+            raise ValueError("invalid quorum step certificate")
+        if cert_step == step - 60:
+            prev_anchors = {mid: cert.anchor_for(mid, committee=committee, chain_id=chain_id,
+                                                 epoch=epoch, next_step=step, market_ids=market_ids)
+                            for mid in market_ids}
+            accrues = True
+        else:
+            if not cert.verify(committee, chain_id=chain_id, epoch=epoch,
+                               step=cert_step, market_ids=market_ids):
+                raise ValueError("invalid quorum step certificate")
+            prev_anchors = {a.market_id: a for a in cert.checkpoint.anchors}
     elif isinstance(cert, Checkpoint):
         if (cert.chain_id != chain_id or cert.committee_hash != committee_digest(committee)
-                or cert.epoch != epoch or cert.step != step - 60
+                or cert.epoch != epoch or cert.step > step - 60
                 or tuple(a.market_id for a in cert.anchors) != market_ids):
             raise ValueError("invalid certified checkpoint")
         prev_anchors = {a.market_id: a for a in cert.anchors}
+        accrues = cert.step == step - 60
     else:
         raise ValueError("expected a QuorumStepCert or Checkpoint for cert")
     unusable_ids = frozenset(unusable)
@@ -114,7 +145,7 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
         if leaf.flags == SESSION_OPEN:
             if anchor.i_fund != leaf.i_fund:
                 raise ValueError(f"market {mid} open anchor funding disagrees with leaf")
-            if prev_anchor is not None:
+            if prev_anchor is not None and accrues:
                 delta_roll = roll_delta(prev_anchor, anchor.roll_seconds, cycle=anchor.cycle)
                 if market.roll_seconds:
                     prop_index = futures_index(anchor.f1, anchor.f2, anchor.roll_seconds)
@@ -130,6 +161,15 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                                and anchor.i_fund == prev_anchor.i_fund + base_funding(idx, anchor.premium_e8)
                                for idx in range(low, approx + 3)):
                         raise ValueError(f"market {mid} funding disagrees with certified step")
+            elif prev_anchor is not None:
+                if market.roll_seconds:
+                    handoff_held = (prev_anchor.roll_seconds == ROLL_SECONDS
+                                    and (anchor.roll_seconds, anchor.cycle) == (0, prev_anchor.cycle + 1))
+                    if not handoff_held and ((anchor.roll_seconds, anchor.cycle)
+                                             != (prev_anchor.roll_seconds, prev_anchor.cycle)):
+                        raise ValueError(f"market {mid} held roll schedule disagrees with certified state")
+                if mid not in dividend_ids and anchor.i_fund != prev_anchor.i_fund:
+                    raise ValueError(f"market {mid} held funding disagrees with certified state")
         elif prev_anchor is not None:
             if ((anchor.i_fund, anchor.roll_seconds, anchor.cycle)
                     != (prev_anchor.i_fund, prev_anchor.roll_seconds, prev_anchor.cycle)):
@@ -141,6 +181,8 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                 raise ValueError(f"market {mid} has no usable local observation to verify proposal")
             if leaf.flags != local_leaf.flags:
                 raise ValueError(f"market {mid} flags {leaf.flags} disagree with local {local_leaf.flags}")
+            if leaf.flags != SESSION_OPEN and prev_anchor is not None and anchor == prev_anchor:
+                continue
             _check_bps("mark", mid, leaf.mark, local_leaf.mark, max_deviation_bps)
             _check_bps("twap60", mid, leaf.twap60, local_leaf.twap60, max_deviation_bps)
             if (anchor.roll_seconds, anchor.cycle) != (local_anchor.roll_seconds, local_anchor.cycle):
@@ -152,8 +194,20 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                 else:
                     _check_bps("f1", mid, anchor.f1, local_anchor.f1, max_deviation_bps)
                     _check_bps("f2", mid, anchor.f2, local_anchor.f2, max_deviation_bps)
-            if abs(anchor.premium_e8 - local_anchor.premium_e8) > max_deviation_bps * 10_000:
-                raise ValueError(f"market {mid} premium deviates beyond {max_deviation_bps} bps")
+                    prop_spread = anchor.f2 - anchor.f1
+                    local_spread = local_anchor.f2 - local_anchor.f1
+                    local_ref = futures_index(local_anchor.f1, local_anchor.f2, local_anchor.roll_seconds)
+                    if abs(prop_spread - local_spread) * 10_000 > local_ref * eff_spread_bps:
+                        raise ValueError(
+                            f"market {mid} futures spread deviates beyond {eff_spread_bps} bps")
+            if abs(anchor.premium_e8 - local_anchor.premium_e8) > eff_premium_e8:
+                raise ValueError(
+                    f"market {mid} premium deviates beyond {eff_premium_e8} e-8")
+            prop_rate = funding_rate(anchor.premium_e8)
+            local_rate = funding_rate(local_anchor.premium_e8)
+            if abs(prop_rate - local_rate) > eff_funding_rate_e8:
+                raise ValueError(
+                    f"market {mid} funding rate deviates beyond {eff_funding_rate_e8} e-8")
             if max_deviation_bps == 0:
                 if anchor.i_fund != local_anchor.i_fund:
                     raise ValueError(f"market {mid} funding disagrees with local state")
@@ -161,6 +215,21 @@ def verify_proposal(proposal, attestation, openings, *, committee, descriptors, 
                 max_step_fund = (local_leaf.mark * 50_000 * Q32) // (60 * E8) + Q32
                 if abs(anchor.i_fund - local_anchor.i_fund) > max_step_fund:
                     raise ValueError(f"market {mid} dividend-open funding deviates beyond tolerance")
+            elif prev_anchor is not None and accrues and leaf.flags == SESSION_OPEN:
+                delta_roll = roll_delta(prev_anchor, anchor.roll_seconds, cycle=anchor.cycle)
+                if market.roll_seconds:
+                    local_idx = futures_index(local_anchor.f1, local_anchor.f2, anchor.roll_seconds)
+                else:
+                    clamped_lp = min(2_000_000, max(-2_000_000, local_anchor.premium_e8))
+                    local_idx = max(1, round_half_away(local_leaf.mark * E8, E8 + clamped_lp))
+                local_inc = base_funding(local_idx, local_anchor.premium_e8) + delta_roll * Q32
+                prop_inc = anchor.i_fund - prev_anchor.i_fund
+                max_idx = (local_idx * (10_000 + max_deviation_bps)) // 10_000 + 2
+                idx_slack = (local_idx * max_deviation_bps) // 10_000 + 2
+                max_inc_diff = ((idx_slack * abs(local_rate) + max_idx * eff_funding_rate_e8) * Q32
+                                // (60 * E8) + 2)
+                if abs(prop_inc - local_inc) > max_inc_diff:
+                    raise ValueError(f"market {mid} funding increment deviates beyond local bound")
             elif prev_anchor is None and anchor.i_fund != local_anchor.i_fund:
                 raise ValueError(f"market {mid} uncertified funding disagrees with local state")
 
@@ -293,7 +362,8 @@ class QuorumCoordinator:
 
     def submit_proposal(self, proposal, attestation=None, openings=None, *, beacon=None,
                         local_leaves=None, local_anchors=None, cert=None, last_seq_no=None,
-                        max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS, unusable=(),
+                        max_deviation_bps=DEFAULT_MAX_DEVIATION_BPS, max_premium_e8=None,
+                        max_funding_rate_e8=None, max_spread_bps=None, unusable=(),
                         dividend_opens=()):
         """Authenticate, verify and record one signer's CheckpointProposal for the open step."""
         if not isinstance(proposal, CheckpointProposal):
@@ -342,8 +412,9 @@ class QuorumCoordinator:
                         descriptors=self.descriptors, chain_id=self.chain_id, epoch=self.epoch,
                         step=self.step, local_leaves=local_leaves, local_anchors=local_anchors,
                         cert=effective_cert, last_seq_no=seq_floor, beacon=beacon,
-                        max_deviation_bps=max_deviation_bps, unusable=unusable,
-                        dividend_opens=dividend_opens)
+                        max_deviation_bps=max_deviation_bps, max_premium_e8=max_premium_e8,
+                        max_funding_rate_e8=max_funding_rate_e8, max_spread_bps=max_spread_bps,
+                        unusable=unusable, dividend_opens=dividend_opens)
         obs = Observation(attestation, tuple(openings[mid] for mid in self.market_ids))
         if prior_obs is None or attestation.seq_no > prior_obs.attestation.seq_no:
             self._observations[index] = obs
@@ -362,13 +433,15 @@ class QuorumCoordinator:
                 tally[cp] = tally.get(cp, 0) + 1
         honest_floor = COMMITTEE_SIZE - THRESHOLD
         candidates = []
-        for rank in range(max_rank + 1):
+        for rank in range(COMMITTEE_SIZE):
             index = self.leader(rank)
             if index in self._equivocators or index not in self._proposals:
                 continue
             prop = self._proposals[index][0]
             support = tally.get(prop.checkpoint, 0)
             coalesce = support if support > honest_floor else 0
+            if rank > max_rank and not coalesce:
+                continue
             candidates.append((-coalesce, rank, prop))
         if not candidates:
             return None
@@ -552,10 +625,13 @@ class EquivocationDetector:
     def _observe(self, kind, key, message, signature):
         if key not in self.signers:
             raise ValueError("the signer is not tracked")
+        cached = self._messages.get((kind, key, message))
+        if cached is not None and cached[1] == signature:
+            return None
         digest, time, slots = _read(kind, key, message)
         if not A.schnorr_verify(key, digest, signature):
             raise ValueError("invalid signature")
-        if (kind, key, message) in self._messages:
+        if cached is not None:
             return None
         self._messages[kind, key, message] = (time, signature)
         found = []

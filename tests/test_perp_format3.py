@@ -430,6 +430,31 @@ class Certificates(unittest.TestCase):
                         jump = size * ((median.mark - before) * P.Q32 - median.i_fund)
                         self.assertEqual(jump, 0)
 
+    def test_older_certificate_sets_hold_baseline_without_accruing(self):
+        cp1 = Q.Checkpoint(
+            self.chain_id, self.committee_hash, 7, STEP + 60,
+            (Q.Anchor(0, 777_000), Q.Anchor(22, 888_000, 71 * F.E8, 73 * F.E8, 12_000, 1200, 1)),
+        )
+        cert1 = Q.QuorumStepCert(cp1, tuple(cp1.sign(s) for s in SECRETS[:5]))
+        stale = F.MarketState(DESCRIPTORS[22].leaf(70 * F.E8, 70 * F.E8, 100, 1),
+                              roll_seconds=600, certified=(100, 600, 0), cycle=0)
+        context = dict(committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(0, 22),
+                       cert=cert1)
+        # At STEP + 180, cert1 (from STEP + 60 < STEP + 120) updates hold baseline without accrual.
+        held_open = stale.advance(
+            STEP + 180, 1, futures=(71 * F.E8, 73 * F.E8), open_seconds=1260, premium_e8=5_000,
+            samples=samples(STEP + 180, 71 * F.E8), **context,
+        )
+        self.assertEqual(held_open.certified, (888_000, 1200, 1))
+        self.assertEqual((held_open.leaf.i_fund, held_open.roll_seconds, held_open.cycle),
+                         (888_000, 1200, 1))
+        held_closed = stale.advance(STEP + 180, 0, **context)
+        self.assertEqual(held_closed.certified, (888_000, 1200, 1))
+        self.assertEqual((held_closed.cycle, held_closed.premium_e8), (1, 12_000))
+        # A certificate after step - 60 is still rejected.
+        self.assertRaises(ValueError, stale.advance, STEP + 60, 1, futures=(71 * F.E8, 73 * F.E8),
+                          samples=samples(STEP + 60, 71 * F.E8), **context)
+
     def test_proposal_codec_domain_and_schedule(self):
         self.assertEqual(Q.PROPOSAL_TAG, "Sequentia/oracle/perp-proposal")
         self.assertNotEqual(Q.PROPOSAL_TAG, Q.TAG)

@@ -859,6 +859,167 @@ class Proposals(unittest.TestCase):
         self.assertIsNone(c.select_proposal(max_rank=0))
         self.assertEqual(c.select_proposal(max_rank=1), p1)
 
+        # Once >= 3 non-equivocating signers vote for r1, even max_rank=0 coalesces onto r1.
+        r3 = c.leader(3)
+        c.submit_vote(p1.checkpoint, p1.checkpoint.sign(SECRETS[r3 - 1]))
+        self.assertEqual(c.select_proposal(max_rank=0), p1)
+
+    def test_byzantine_leader_funding_and_spread_manipulation_rejected(self):
+        c = coordinator()
+        c.begin_step(STEP)
+        leader = c.leader(0)
+        follower = c.leader(1)
+        _, _, _, local_leaves, local_anchors = _live_proposal(
+            follower, STEP, seq=1, spot_bps=0, fut_bps=0, premium_e8=0)
+
+        # H1: True premium is 0, so proposing +-100,000 keeps mark within +-10 bps (well inside
+        # 100 bps mark tolerance) while saturating funding at +-50,000. Honest signers reject both.
+        for bad_prem in (100_000, -100_000):
+            prop, att, openings, _, _ = _live_proposal(
+                leader, STEP, seq=1, spot_bps=0, fut_bps=0, premium_e8=bad_prem)
+            self.assertLessEqual(
+                abs(openings[0][0].mark - local_leaves[0].mark) * 10_000,
+                local_leaves[0].mark * 100,
+            )
+            self.assertRaisesRegex(
+                ValueError, "premium deviates", K.verify_proposal, prop, att, openings,
+                committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+                local_leaves=local_leaves, local_anchors=local_anchors,
+                beacon=beacon(leader), max_deviation_bps=100,
+            )
+            # Even if max_premium_e8 is widened, the tight funding-rate bound rejects saturation.
+            self.assertRaisesRegex(
+                ValueError, "funding rate deviates", K.verify_proposal, prop, att, openings,
+                committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+                local_leaves=local_leaves, local_anchors=local_anchors,
+                beacon=beacon(leader), max_deviation_bps=100, max_premium_e8=200_000,
+            )
+
+        # Also test at an accruing certified step (STEP + 60) and verify funding increment bound.
+        p0, _, _, _, _ = _live_proposal(leader, STEP, seq=1, premium_e8=0)
+        cert0 = Q.QuorumStepCert(p0.checkpoint, tuple(p0.checkpoint.sign(s) for s in SECRETS[:5]))
+        _, _, _, local_leaves2, local_anchors2 = _live_proposal(
+            follower, STEP + 60, seq=2, premium_e8=0, cert=cert0)
+        for bad_prem in (100_000, -100_000):
+            prop2, att2, open2, _, _ = _live_proposal(
+                leader, STEP + 60, seq=2, premium_e8=bad_prem, cert=cert0)
+            self.assertRaises(
+                ValueError, K.verify_proposal, prop2, att2, open2,
+                committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP + 60,
+                local_leaves=local_leaves2, local_anchors=local_anchors2, cert=cert0,
+                beacon=beacon(leader), max_deviation_bps=100,
+            )
+
+        # H1: Manipulating f2 - f1 futures spread within 100 bps individual leg bounds is rejected.
+        f1_skew = 70 * F.E8 * 9_940 // 10_000
+        f2_skew = 72 * F.E8 * 10_060 // 10_000
+        btc_state = F.MarketState(SERVED[0].leaf(100_000 * F.E8, 100_000 * F.E8, 0, 1)).advance(
+            STEP, 1, price=100_000 * F.E8,
+            samples=[(t, 100_000 * F.E8) for t in range(STEP - 55, STEP, 5)],
+        )
+        wti_idx = F.futures_index(f1_skew, f2_skew, 0)
+        wti_state = F.MarketState(SERVED[1].leaf(wti_idx, wti_idx, 0, 1)).advance(
+            STEP, 1, futures=(f1_skew, f2_skew), open_seconds=0,
+            samples=[(t, wti_idx) for t in range(STEP - 55, STEP, 5)],
+        )
+        skew_leaves = (btc_state.leaf, wti_state.leaf)
+        skew_tree = P.MarketTree(skew_leaves)
+        skew_att = P.AttestationV3(KEYS[leader - 1], STEP, skew_tree.root, 1,
+                                   beacon(leader)).sign(SECRETS[leader - 1])
+        skew_openings = {x.market_id: (x, skew_tree.proof(x.market_id)) for x in skew_leaves}
+        skew_cp = Q.Checkpoint(
+            CHAIN, Q.committee_digest(KEYS), 7, STEP,
+            (Q.Anchor(0, 0, 0, 0, 0, 0, 0), Q.Anchor(22, 0, f1_skew, f2_skew, 0, 0, 0)),
+        )
+        skew_prop = Q.CheckpointProposal(KEYS[leader - 1], skew_tree.root, 1,
+                                         skew_cp).sign(SECRETS[leader - 1])
+        self.assertRaisesRegex(
+            ValueError, "futures spread deviates", K.verify_proposal,
+            skew_prop, skew_att, skew_openings,
+            committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP,
+            local_leaves=local_leaves, local_anchors=local_anchors,
+            beacon=beacon(leader), max_deviation_bps=100,
+        )
+
+    def test_older_certificate_hold_and_closed_market_frozen_mark(self):
+        leader, follower = 1, 2
+        p0, _, _, _, _ = _live_proposal(leader, STEP, seq=1, roll_seconds=600)
+        cert0 = Q.QuorumStepCert(p0.checkpoint, tuple(p0.checkpoint.sign(s) for s in SECRETS[:5]))
+
+        # C1: At STEP + 120 with cert0 from STEP (< step - 60), holding cert0 passes while
+        # attempting to accrue funding or advance roll_seconds from cert0 is rejected.
+        prop_hold, att_hold, open_hold, leaves_hold, anchors_hold = _live_proposal(
+            leader, STEP + 120, seq=2, roll_seconds=600)
+        K.verify_proposal(
+            prop_hold, att_hold, open_hold,
+            committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP + 120,
+            local_leaves=leaves_hold, local_anchors=anchors_hold, cert=cert0,
+            beacon=beacon(leader), max_deviation_bps=100,
+        )
+        accrued_fund = F.base_funding(100_000 * F.E8, 0)
+        bad_leaf0 = replace(open_hold[0][0], i_fund=accrued_fund)
+        bad_tree = P.MarketTree((bad_leaf0, open_hold[22][0]))
+        bad_att = P.AttestationV3(KEYS[leader - 1], STEP + 120, bad_tree.root, 2,
+                                  beacon(leader)).sign(SECRETS[leader - 1])
+        bad_open = {0: (bad_leaf0, bad_tree.proof(0)),
+                    22: (open_hold[22][0], bad_tree.proof(22))}
+        bad_cp = replace(prop_hold.checkpoint, anchors=(
+            replace(prop_hold.checkpoint.anchors[0], i_fund=accrued_fund),
+            prop_hold.checkpoint.anchors[1],
+        ))
+        bad_prop = Q.CheckpointProposal(KEYS[leader - 1], bad_tree.root, 2,
+                                        bad_cp).sign(SECRETS[leader - 1])
+        self.assertRaisesRegex(
+            ValueError, "held funding disagrees", K.verify_proposal,
+            bad_prop, bad_att, bad_open,
+            committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP + 120,
+            local_leaves=leaves_hold, local_anchors=anchors_hold, cert=cert0,
+            beacon=beacon(leader), max_deviation_bps=100,
+        )
+
+        # M2: At STEP + 60, market 22 (WTI) is closed (flags=0) and preserves cert0's anchor,
+        # while follower's frozen local mark/TWAP for market 22 differs by 500 bps (> 100 bps).
+        quorum = dict(cert=cert0, committee=KEYS, chain_id=CHAIN, epoch=7, market_ids=IDS)
+        btc_l = F.MarketState(SERVED[0].leaf(100_000 * F.E8, 100_000 * F.E8, 0, 1)).advance(
+            STEP + 60, 1, price=100_000 * F.E8,
+            samples=[(t, 100_000 * F.E8) for t in range(STEP + 5, STEP + 60, 5)],
+            **quorum,
+        ).leaf
+        closed_leader_wti = SERVED[1].leaf(70 * F.E8, 70 * F.E8, 0, 0)
+        closed_local_wti = SERVED[1].leaf(665 * F.E8 // 10, 665 * F.E8 // 10, 0, 0)
+        c_tree = P.MarketTree((btc_l, closed_leader_wti))
+        c_att = P.AttestationV3(KEYS[leader - 1], STEP + 60, c_tree.root, 2,
+                                beacon(leader)).sign(SECRETS[leader - 1])
+        c_open = {0: (btc_l, c_tree.proof(0)), 22: (closed_leader_wti, c_tree.proof(22))}
+        c_cp = Q.Checkpoint(
+            CHAIN, Q.committee_digest(KEYS), 7, STEP + 60,
+            (Q.Anchor(0, btc_l.i_fund, 0, 0, 0, 0, 0), cert0.checkpoint.anchors[1]),
+        )
+        c_prop = Q.CheckpointProposal(KEYS[leader - 1], c_tree.root, 2,
+                                      c_cp).sign(SECRETS[leader - 1])
+        f_leaves = {0: btc_l, 22: closed_local_wti}
+        f_anchors = {0: Q.Anchor(0, btc_l.i_fund, 0, 0, 0, 0, 0),
+                     22: Q.Anchor(22, 0, 66 * F.E8, 68 * F.E8, 0, 600, 0)}
+        K.verify_proposal(
+            c_prop, c_att, c_open,
+            committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP + 60,
+            local_leaves=f_leaves, local_anchors=f_anchors, cert=cert0,
+            beacon=beacon(leader), max_deviation_bps=100,
+        )
+        # Modifying the closed market's anchor away from cert0 re-enables local mark bounds.
+        altered_cp = replace(c_cp, anchors=(
+            c_cp.anchors[0], replace(c_cp.anchors[1], premium_e8=1_000),
+        ))
+        altered_prop = Q.CheckpointProposal(KEYS[leader - 1], c_tree.root, 2,
+                                            altered_cp).sign(SECRETS[leader - 1])
+        self.assertRaisesRegex(
+            ValueError, "mark deviates", K.verify_proposal,
+            altered_prop, c_att, c_open,
+            committee=KEYS, descriptors=SERVED, chain_id=CHAIN, epoch=7, step=STEP + 60,
+            local_leaves=f_leaves, local_anchors=f_anchors, cert=cert0,
+            beacon=beacon(leader), max_deviation_bps=100,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
