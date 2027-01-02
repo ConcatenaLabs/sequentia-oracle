@@ -48,8 +48,8 @@ from .perp_coordinator import ROOT, STEP, Equivocation, EquivocationDetector, Qu
 from .perp_format3 import AttestationV3, check_bytes, check_int
 from .perp_quorum import COMMITTEE_SIZE, THRESHOLD, Checkpoint, committee_digest
 from .perp_signer import (ConfigError, Journal, _size, _unhex, compact_json, config_hex, config_number,
-                          load_json_config, lock_file, openings_of, quorum_context, refuse_unknown,
-                          root_of, run_rounds, vote_of)
+                          load_json_config, lock_file, openings_of, proposal_of, quorum_context,
+                          refuse_unknown, root_of, run_rounds, vote_of)
 
 CONFIG_KEYS = ("committee", "chain_id", "epoch", "seq_asset", "signers", "state", "output", "interval",
                "timeout", "max_bytes", "max_age", "retain_days", "pay_to", "fee_atoms", "seqc",
@@ -380,10 +380,12 @@ class EvidenceIndex(EquivocationDetector):
         self.fresh = []
 
     def _observe(self, kind, key, message, signature):
-        if (kind, key, message) in self._messages:
+        cached = self._messages.get((kind, key, message))
+        if cached is not None and cached[1] == signature:
             return None
         found = super()._observe(kind, key, message, signature)
-        self.fresh.append((kind, key, self._messages[kind, key, message][0], message, signature))
+        if cached is None:
+            self.fresh.append((kind, key, self._messages[kind, key, message][0], message, signature))
         return found
 
     def restore(self, rows, cutoff):
@@ -598,6 +600,9 @@ class PerpWatcher:
         self._found(self.detector.observe_root(root))
         return root
 
+    def _take_proposal(self, record):
+        self._found(self.detector.observe_proposal(proposal_of(record)))
+
     def _take_vote(self, record):
         checkpoint, vote = vote_of(record)
         before = len(self.detector.fresh)
@@ -636,7 +641,8 @@ class PerpWatcher:
             except (ValueError, RecursionError):
                 ignored += 1
                 continue
-            for present, take in (("message", self._take_root), ("checkpoint", self._take_vote)):
+            for present, take in (("message", self._take_root), ("proposal", self._take_proposal),
+                                  ("checkpoint", self._take_vote)):
                 if present not in record:
                     continue
                 try:

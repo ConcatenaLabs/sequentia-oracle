@@ -2,7 +2,7 @@
 # Distributed under the MIT software license.
 """One signed checkpoint across markets per UTC minute. See doc/format.md."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from struct import Struct
 
@@ -11,9 +11,11 @@ from .perp_catalog import CATALOG
 from .perp_format3 import MAX_FUND, MIN_TIME, check_bytes, check_int, check_key
 
 TAG = "Sequentia/oracle/perp-qc"
+PROPOSAL_TAG = "Sequentia/oracle/perp-proposal"
 THRESHOLD = 5
 COMMITTEE_SIZE = 7
 _HEADER = Struct("<32s32sQIH")
+_PROPOSAL_HEAD = Struct("<32s32sQ")
 _ROW = Struct("<H16sqqqII")
 _CERT_LEN = Struct("<I")
 _VOTE_LEN = 32 + 64
@@ -33,6 +35,27 @@ def check_step(time):
     check_int("time", time, MIN_TIME, 2**32 - 1)
     if time % 60:
         raise ValueError("expected a UTC minute boundary")
+
+
+def slot_leader(step, rank=0, *, epoch=0):
+    """Deterministic 1-based signer index for `step` at fallback `rank` (0..6)."""
+    check_step(step)
+    check_int("rank", rank, 0, COMMITTEE_SIZE - 1)
+    check_int("epoch", epoch, 0, 2**64 - 1)
+    return ((step // 60 + epoch + rank) % COMMITTEE_SIZE) + 1
+
+
+def leader_order(step, *, epoch=0):
+    """All seven 1-based signer indices in deterministic proposal priority order."""
+    return tuple(slot_leader(step, rank, epoch=epoch) for rank in range(COMMITTEE_SIZE))
+
+
+def proposal_rank(index, step, *, epoch=0):
+    """Fallback rank (0..6) of 1-based signer `index` at `step`."""
+    check_step(step)
+    check_int("signer index", index, 1, COMMITTEE_SIZE)
+    check_int("epoch", epoch, 0, 2**64 - 1)
+    return (index - 1 - (step // 60 + epoch)) % COMMITTEE_SIZE
 
 
 @dataclass(frozen=True)
@@ -208,3 +231,96 @@ class QuorumStepCert:
             if anchor.market_id == market_id:
                 return anchor
         raise ValueError("market missing from checkpoint")
+
+
+@dataclass(frozen=True)
+class CheckpointProposal:
+    proposer: bytes
+    markets_root: bytes
+    seq_no: int
+    checkpoint: Checkpoint
+    signature: bytes = b""
+
+    def __post_init__(self):
+        check_key(self.proposer)
+        check_bytes("markets_root", self.markets_root)
+        check_int("seq_no", self.seq_no, 0, 2**64 - 1)
+        if not isinstance(self.checkpoint, Checkpoint):
+            raise ValueError("expected a checkpoint")
+        if not isinstance(self.signature, bytes) or self.signature:
+            check_bytes("signature", self.signature, 64)
+
+    def message(self):
+        return (_PROPOSAL_HEAD.pack(self.proposer, self.markets_root, self.seq_no)
+                + self.checkpoint.message())
+
+    @classmethod
+    def decode(cls, data, signature=b""):
+        if not isinstance(data, bytes) or len(data) < _PROPOSAL_HEAD.size + _HEADER.size:
+            raise ValueError("missing checkpoint proposal header")
+        proposer, markets_root, seq_no = _PROPOSAL_HEAD.unpack_from(data)
+        checkpoint = Checkpoint.decode(data[_PROPOSAL_HEAD.size:])
+        return cls(proposer, markets_root, seq_no, checkpoint, signature)
+
+    def digest(self):
+        return A.tagged_hash(PROPOSAL_TAG, self.message())
+
+    def sign(self, secret, aux=bytes(32)):
+        if A.xonly_pubkey(secret) != self.proposer:
+            raise ValueError("the secret belongs to another signer")
+        return replace(self, signature=A.schnorr_sign(secret, self.digest(), aux))
+
+    def verify(self, committee, *, chain_id, epoch, step, market_ids):
+        if not isinstance(self.checkpoint, Checkpoint) or len(self.signature) != 64:
+            return False
+        try:
+            check_bytes("chain_id", chain_id)
+            check_int("epoch", epoch, 0, 2**64 - 1)
+            check_step(step)
+            ids = tuple(market_ids)
+            for mid in ids:
+                check_int("market_id", mid, 0, len(CATALOG) - 1)
+            keys = tuple(committee)
+            expected_committee = committee_digest(keys)
+            if (self.proposer not in keys
+                    or self.checkpoint.chain_id != chain_id
+                    or self.checkpoint.committee_hash != expected_committee
+                    or self.checkpoint.epoch != epoch
+                    or self.checkpoint.step != step
+                    or tuple(a.market_id for a in self.checkpoint.anchors) != ids):
+                return False
+            return A.schnorr_verify(self.proposer, self.digest(), self.signature)
+        except (ValueError, TypeError):
+            return False
+
+
+def median_anchor(anchors):
+    """Componentwise median of five verified anchors for one market."""
+    if len(anchors) != THRESHOLD or any(not isinstance(a, Anchor) for a in anchors):
+        raise ValueError("expected five anchors")
+    mid = anchors[0].market_id
+    if any(a.market_id != mid for a in anchors):
+        raise ValueError("anchors must name the same market")
+    fund = sorted(a.i_fund for a in anchors)[2]
+    premium = sorted(a.premium_e8 for a in anchors)[2]
+    if not CATALOG[mid].roll_seconds:
+        return Anchor(mid, fund, 0, 0, premium, 0, 0)
+    f1 = sorted(a.f1 for a in anchors)[2]
+    f2 = sorted(a.f2 for a in anchors)[2]
+    cycle, seconds = sorted((a.cycle, a.roll_seconds) for a in anchors)[2]
+    return Anchor(mid, fund, f1, f2, premium, seconds, cycle)
+
+
+def median_checkpoint(checkpoints):
+    """Aggregate five verified checkpoints of one context and step."""
+    if len(checkpoints) != THRESHOLD or any(not isinstance(c, Checkpoint) for c in checkpoints):
+        raise ValueError("expected five checkpoints")
+    first = checkpoints[0]
+    ids = tuple(a.market_id for a in first.anchors)
+    for cp in checkpoints[1:]:
+        if ((cp.chain_id, cp.committee_hash, cp.epoch, cp.step)
+                != (first.chain_id, first.committee_hash, first.epoch, first.step)
+                or tuple(a.market_id for a in cp.anchors) != ids):
+            raise ValueError("checkpoints must share one context, step and market set")
+    anchors = tuple(median_anchor(col) for col in zip(*(cp.anchors for cp in checkpoints)))
+    return Checkpoint(first.chain_id, first.committee_hash, first.epoch, first.step, anchors)

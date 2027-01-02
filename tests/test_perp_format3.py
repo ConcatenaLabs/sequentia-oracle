@@ -376,9 +376,17 @@ class Certificates(unittest.TestCase):
         self.assertEqual((reopened_after_handoff.cycle, reopened_after_handoff.roll_seconds), (1, 0))
         self.assertEqual(reopened_after_handoff.leaf.i_fund, 0)
 
-        # Without a certificate, contract cycle must not advance and held weight stays fixed.
-        self.assertRaises(ValueError, state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
-                          cycle=1, samples=samples(step, 72 * F.E8))
+        # Persisted verified completed baseline permits zero-second handoff, while an uncertified
+        # local completion is rejected.
+        persisted_handoff = state.advance(
+            step, 1, futures=(72 * F.E8, 74 * F.E8), open_seconds=0, cycle=1,
+            samples=samples(step, 72 * F.E8),
+        )
+        self.assertEqual((persisted_handoff.cycle, persisted_handoff.roll_seconds), (1, 0))
+        self.assertEqual(persisted_handoff.leaf.i_fund, 0)
+        self.assertRaises(ValueError, replace(state, certified=None).advance, step, 1,
+                          futures=(72 * F.E8, 74 * F.E8), cycle=1,
+                          samples=samples(step, 72 * F.E8))
         held_without_cert = state.advance(
             step, 1, futures=(72 * F.E8, 74 * F.E8),
             samples=samples(step, 72 * F.E8),
@@ -411,6 +419,28 @@ class Certificates(unittest.TestCase):
         self.assertRaises(ValueError, mid_state.advance, step, 1, futures=(72 * F.E8, 74 * F.E8),
                           cycle=1, samples=samples(step, 72 * F.E8))
 
+        # Held older certificate (< step - 60) with completed roll (432,000, cycle=0) permits
+        # handoff to (0, cycle=1) without local self.cycle having already advanced to 1.
+        lagged_state = F.MarketState(DESCRIPTORS[22].leaf(72 * F.E8, 72 * F.E8, 0, 3),
+                                     roll_seconds=431_940, certified=(0, 431_940, 0), cycle=0)
+        held_handoff = lagged_state.advance(
+            STEP + 120, 1, futures=(72 * F.E8, 74 * F.E8), open_seconds=60, cycle=1,
+            samples=samples(STEP + 120, 72 * F.E8),
+            cert=cert, committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(22,),
+        )
+        self.assertEqual((held_handoff.cycle, held_handoff.roll_seconds), (1, 0))
+        self.assertEqual(held_handoff.leaf.i_fund, 0)
+        self.assertEqual(held_handoff.certified, (0, 432_000, 0))
+        # Incomplete older certificate (431,940, cycle=0) still refuses handoff to cycle=1.
+        cp_mid = Q.Checkpoint(self.chain_id, self.committee_hash, 7, STEP, (anchor_mid,))
+        cert_mid = Q.QuorumStepCert(cp_mid, tuple(cp_mid.sign(s) for s in SECRETS[:5]))
+        self.assertRaises(
+            ValueError, lagged_state.advance, STEP + 120, 1,
+            futures=(72 * F.E8, 74 * F.E8), open_seconds=0, cycle=1,
+            samples=samples(STEP + 120, 72 * F.E8),
+            cert=cert_mid, committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(22,),
+        )
+
     def test_roll_vectors_across_all_subsets(self):
         expected = [(7270990000, 7272000000), (6996500000, 6996509995),
                     (7300800481, 7300800532)]
@@ -429,6 +459,82 @@ class Certificates(unittest.TestCase):
                     for size in (10**6, -(10**12)):
                         jump = size * ((median.mark - before) * P.Q32 - median.i_fund)
                         self.assertEqual(jump, 0)
+
+    def test_older_certificate_sets_hold_baseline_without_accruing(self):
+        cp1 = Q.Checkpoint(
+            self.chain_id, self.committee_hash, 7, STEP + 60,
+            (Q.Anchor(0, 777_000), Q.Anchor(22, 888_000, 71 * F.E8, 73 * F.E8, 12_000, 1200, 1)),
+        )
+        cert1 = Q.QuorumStepCert(cp1, tuple(cp1.sign(s) for s in SECRETS[:5]))
+        stale = F.MarketState(DESCRIPTORS[22].leaf(70 * F.E8, 70 * F.E8, 100, 1),
+                              roll_seconds=600, certified=(100, 600, 0), cycle=0)
+        context = dict(committee=KEYS, chain_id=self.chain_id, epoch=7, market_ids=(0, 22),
+                       cert=cert1)
+        # At STEP + 180, cert1 (from STEP + 60 < STEP + 120) updates hold baseline without accrual.
+        held_open = stale.advance(
+            STEP + 180, 1, futures=(71 * F.E8, 73 * F.E8), open_seconds=1260, premium_e8=5_000,
+            samples=samples(STEP + 180, 71 * F.E8), **context,
+        )
+        self.assertEqual(held_open.certified, (888_000, 1200, 1))
+        self.assertEqual((held_open.leaf.i_fund, held_open.roll_seconds, held_open.cycle),
+                         (888_000, 1200, 1))
+        held_closed = stale.advance(STEP + 180, 0, **context)
+        self.assertEqual(held_closed.certified, (888_000, 1200, 1))
+        self.assertEqual((held_closed.cycle, held_closed.premium_e8), (1, 12_000))
+        # A certificate after step - 60 is still rejected.
+        self.assertRaises(ValueError, stale.advance, STEP + 60, 1, futures=(71 * F.E8, 73 * F.E8),
+                          samples=samples(STEP + 60, 71 * F.E8), **context)
+
+    def test_proposal_codec_domain_and_schedule(self):
+        self.assertEqual(Q.PROPOSAL_TAG, "Sequentia/oracle/perp-proposal")
+        self.assertNotEqual(Q.PROPOSAL_TAG, Q.TAG)
+        order = Q.leader_order(STEP, epoch=7)
+        self.assertEqual(len(order), 7)
+        self.assertEqual(set(order), set(range(1, 8)))
+        for rank, index in enumerate(order):
+            self.assertEqual(Q.slot_leader(STEP, rank, epoch=7), index)
+            self.assertEqual(Q.proposal_rank(index, STEP, epoch=7), rank)
+        # Advancing one minute rotates the primary slot leader by one position.
+        self.assertEqual(Q.leader_order(STEP + 60, epoch=7), order[1:] + order[:1])
+        for bad_rank in (-1, 7, True):
+            self.assertRaises(ValueError, Q.slot_leader, STEP, bad_rank)
+        for bad_index in (0, 8, True):
+            self.assertRaises(ValueError, Q.proposal_rank, bad_index, STEP)
+        self.assertRaises(ValueError, Q.slot_leader, STEP + 1)
+
+        root = b"\xdd" * 32
+        prop = Q.CheckpointProposal(KEYS[0], root, 42, self.cp).sign(SECRETS[0])
+        raw = prop.message()
+        self.assertEqual(len(raw), 72 + len(self.cp.message()))
+        self.assertEqual(Q.CheckpointProposal.decode(raw, prop.signature), prop)
+        self.assertTrue(prop.verify(KEYS, **self.context))
+        for cut in (0, 71, 72, len(raw) - 1):
+            self.assertRaises(ValueError, Q.CheckpointProposal.decode, raw[:cut])
+        self.assertRaises(ValueError, Q.CheckpointProposal.decode, raw + b"\x00")
+        self.assertRaises(ValueError, prop.sign, SECRETS[1])
+        # Proposal signatures are domain-separated from QuorumStepCert votes and Format 3 roots.
+        self.assertFalse(A.schnorr_verify(KEYS[0], self.cp.digest(), prop.signature))
+        qc_sig = self.cp.sign(SECRETS[0])[1]
+        self.assertFalse(replace(prop, signature=qc_sig).verify(KEYS, **self.context))
+        for change in (dict(chain_id=b"\x01" * 32), dict(epoch=8), dict(step=STEP + 60),
+                       dict(market_ids=(0,))):
+            self.assertFalse(prop.verify(KEYS, **(self.context | change)))
+        stranger = Q.CheckpointProposal(A.xonly_pubkey(SECRETS[7]), root, 42,
+                                        self.cp).sign(SECRETS[7])
+        self.assertFalse(stranger.verify(KEYS, **self.context))
+
+        # Componentwise median checkpoint resists two Byzantine outliers.
+        cps = [
+            Q.Checkpoint(self.chain_id, self.committee_hash, 7, STEP, (
+                Q.Anchor(0, 100 + k, premium_e8=1000 + 10 * k),
+                Q.Anchor(22, -500 + k, (70 + k) * F.E8, (72 + k) * F.E8, 2000 + 10 * k, 600, 0),
+            ))
+            for k in (4, 0, 10**9, 2, -10**9)
+        ]
+        med = Q.median_checkpoint(cps)
+        self.assertEqual(med.anchors[0], Q.Anchor(0, 102, premium_e8=1020))
+        self.assertEqual(med.anchors[1],
+                         Q.Anchor(22, -498, 72 * F.E8, 74 * F.E8, 2020, 600, 0))
 
 
 class Feed(unittest.TestCase):
@@ -539,9 +645,14 @@ class Feed(unittest.TestCase):
                 STEP + 120, 1, price=91, premium_e8=5000,
                 cert=cert_div, committee=KEYS, chain_id=bytes(32), epoch=7, market_ids=(8,),
             )
-            self.assertEqual(reopened.leaf.i_fund, 33)
+            self.assertEqual(reopened.leaf.i_fund, 999)
             self.assertEqual(reopened.leaf.mark, 100)
             self.assertFalse(reopened.pending_dividend)
+
+        persisted_div = replace(closed, certified=(999, 0, 0)).advance(
+            STEP, 1, price=91, premium_e8=5000, dividend=(100, 9),
+        )
+        self.assertEqual(persisted_div.leaf.i_fund, 999)
 
         # Terminal dividend accepted at halted ex-open (flags=3) clears pending flags.
         term_halted = closed.advance(STEP, 3, dividend=(100, 100))
@@ -555,6 +666,42 @@ class Feed(unittest.TestCase):
             self.assertEqual(state.leaf, replace(closed.leaf, flags=3))
             self.assertEqual(state.advance(STEP + 60, 1, price=999), state)
             self.assertRaises(ValueError, state.sigma.index, 100)
+
+    def test_persisted_completed_roll_handoff_and_uncertified_rejection(self):
+        f1, f2 = 70 * F.E8, 72 * F.E8
+        persisted = F.MarketState(
+            DESCRIPTORS[22].leaf(f2, f2, 555, 1),
+            roll_seconds=C.ROLL_SECONDS,
+            certified=(555, C.ROLL_SECONDS, 0),
+            cycle=0,
+        )
+        for open_s in (0, 60):
+            handed = persisted.advance(
+                STEP + 120, 1, futures=(f1, f2), open_seconds=open_s, cycle=1,
+                samples=samples(STEP + 120, f1),
+            )
+            self.assertEqual((handed.roll_seconds, handed.cycle, handed.leaf.i_fund), (0, 1, 555))
+            self.assertEqual(handed.leaf.mark, f1)
+
+        uncertified = replace(persisted, certified=None)
+        self.assertRaisesRegex(
+            ValueError, "without certificate",
+            uncertified.advance, STEP + 120, 1, futures=(f1, f2), open_seconds=0, cycle=1,
+            samples=samples(STEP + 120, f1),
+        )
+
+        cp_done = Q.Checkpoint(
+            bytes(32), Q.committee_digest(KEYS), 7, STEP,
+            (Q.Anchor(22, 777, f1, f2, 0, C.ROLL_SECONDS, 0),),
+        )
+        cert_done = Q.QuorumStepCert(cp_done, tuple(cp_done.sign(s) for s in SECRETS[:5]))
+        from_older = uncertified.advance(
+            STEP + 120, 1, futures=(f1, f2), open_seconds=0, cycle=1,
+            samples=samples(STEP + 120, f1),
+            cert=cert_done, committee=KEYS, chain_id=bytes(32), epoch=7, market_ids=(22,),
+        )
+        self.assertEqual((from_older.roll_seconds, from_older.cycle, from_older.leaf.i_fund),
+                         (0, 1, 777))
 
 
 if __name__ == "__main__":
