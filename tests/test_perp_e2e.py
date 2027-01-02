@@ -109,10 +109,20 @@ def append_jsonl(path, *rows):
 
 class Clock:
     def __init__(self, now=T0):
-        self.now = now
+        self._now = now
+
+    @property
+    def now(self):
+        return self._now
+
+    @now.setter
+    def now(self, value):
+        if value < self._now:
+            raise AssertionError(f"clock stepped backwards from {self._now} to {value}")
+        self._now = value
 
     def __call__(self):
-        return self.now
+        return self._now
 
 
 class DynamicFeedSource:
@@ -326,7 +336,8 @@ class SimulatedChain:
         return found
 
     def verify_slash_covenant(self, slash):
-        """Verify `seqdex/oracle-bond-v2` transaction layout, Taproot tree, burn, and witness."""
+        """Simulate `seqdex/oracle-bond-v2` covenant checks offline in Python (transaction layout,
+        Taproot tree, 95% OP_RETURN burn, and witness PATH predicates, without `seqc` Bit-Machine)."""
         if slash.get("template") != W.TEMPLATE or slash.get("template_hash") != W.TEMPLATE_HASH:
             raise ValueError("wrong oracle-bond-v2 template metadata")
         if slash.get("cmr") != W.CMR:
@@ -600,13 +611,30 @@ class CommitteeHarness(unittest.TestCase):
                 break
         else:
             needed_rank = 0
-        wait_seconds = max(5, needed_rank * self.signer_template["leader_timeout"])
+        timeout = self.signer_template["leader_timeout"]
+        if needed_rank > 0:
+            # Before leader_timeout expires for `needed_rank`, fallback votes are withheld
+            # and no QuorumStepCert can form for `step`.
+            self.clock.now = step + needed_rank * timeout - 1
+            for i in online:
+                self.assertEqual(signers[i].tick(), 0)
+                self.assertLess(signers[i].core.voted_step, step)
+            self.confirm_all_rotations(online)
+            pre_summary = watcher.round()
+            self.assertEqual(pre_summary["certs"], 0)
+        else:
+            pre_summary = {"bundles": 0, "certs": 0, "conflicts": 0, "slashes": 0}
+
+        wait_seconds = max(5, needed_rank * timeout)
         self.clock.now = step + wait_seconds
         for i in online:
             signers[i].tick()
         self.confirm_all_rotations(online)
 
-        summary = watcher.round()
+        post_summary = watcher.round()
+        if needed_rank > 0 and len(online) >= Q.THRESHOLD:
+            self.assertEqual(post_summary["certs"], 1)
+        summary = {k: pre_summary[k] + post_summary[k] for k in post_summary}
         if settle_cospend and summary["bundles"] > 0:
             latest_bundle = self.watcher_records("bundles")[-1]
             logs_map = {i: self.signer_records(i) for i in range(1, 8)}
@@ -779,14 +807,22 @@ class PerpFormat3EndToEnd(CommitteeHarness):
         }
         online_1 = [i for i in range(1, 8) if i not in offline_1]
         self.assertEqual(len(online_1), 5)
+        l1_winner = Q.slot_leader(step1, 1, epoch=self.epoch)
+        self.assertIn(l1_winner, online_1)
         res1 = self.run_committee_minute(signers, watcher, step1, online=online_1)
         self.assertEqual(res1, {"bundles": 1, "certs": 1, "conflicts": 0, "slashes": 0})
+        cert1 = Q.QuorumStepCert.decode(bytes.fromhex(self.watcher_records("certs")[-1]["cert"]))
+        l1_prop = next(
+            S.proposal_of(r) for r in self.signer_records(l1_winner)
+            if "proposal" in r and r["time"] == step1
+        )
+        self.assertEqual(cert1.checkpoint, l1_prop.checkpoint)
 
-        # Rotate due batches for all 7 signers through T0 + 90 and T0 + 120, and run Minute 2
-        # with ranks 0 and 1 BOTH offline (fallback to rank 2).
-        for sub_t in (T0 + 60, T0 + 90):
+        # Rejoin offline_1 monotonically after T0 + 75 and rotate due batches through T0 + 90,
+        # then run Minute 2 with ranks 0 and 1 BOTH offline (fallback to rank 2).
+        for sub_t, who in ((T0 + 80, offline_1), (T0 + 90, range(1, 8))):
             self.clock.now = sub_t
-            for i in offline_1:
+            for i in who:
                 signers[i].tick()
             self.confirm_all_rotations()
 
@@ -797,19 +833,17 @@ class PerpFormat3EndToEnd(CommitteeHarness):
         }
         online_2 = [i for i in range(1, 8) if i not in offline_2]
         l2_winner = Q.slot_leader(step2, 2, epoch=self.epoch)
-        self.assertEqual(online_2[0] if l2_winner == online_2[0] else l2_winner, l2_winner)
+        self.assertIn(l2_winner, online_2)
         res2 = self.run_committee_minute(signers, watcher, step2, online=online_2)
         self.assertEqual(res2, {"bundles": 1, "certs": 1, "conflicts": 0, "slashes": 0})
-        for i in offline_2:
-            signers[i].tick()
-        self.confirm_all_rotations()
 
-        # Advance through T0 + 150 and T0 + 180 so all 6 staggered batches complete rotation,
-        # then run Minute 3 (T0 + 180) on all 7 signers under rotated beacon programs.
-        self.clock.now = T0 + 150
-        for i in range(1, 8):
-            signers[i].tick()
-        self.confirm_all_rotations()
+        # Rejoin offline_2 monotonically after T0 + 150 so overdue batches (T0+120 and T0+150)
+        # complete rotation before Minute 3 (T0 + 180) rotates the final initial batch.
+        for sub_t in (T0 + 155, T0 + 160):
+            self.clock.now = sub_t
+            for i in offline_2:
+                signers[i].tick()
+            self.confirm_all_rotations()
 
         step3 = T0 + 180
         res3 = self.run_committee_minute(signers, watcher, step3, online=range(1, 8))
@@ -820,9 +854,25 @@ class PerpFormat3EndToEnd(CommitteeHarness):
             live_now = set(self.chain.beacon_utxos[i].values())
             self.assertEqual(len(self.chain.beacon_utxos[i]), 64)
             self.assertTrue(live_now.isdisjoint(initial_programs[i]))
-            # Any stale Minute-0 root is rejected by live_beacon and verify_market under live_now.
-            stale_att = S.root_of(self.signer_records(i)[0])
+            # Any stale Minute-0 root is rejected by live_beacon and by verify_market when checked
+            # against a current live on-chain beacon program.
+            stale_rec0 = self.signer_records(i)[0]
+            stale_att = S.root_of(stale_rec0)
             self.assertIsNone(self.chain.live_beacon(i, stale_att))
+            stale_leaf0, stale_proof0 = S.openings_of(stale_rec0)[0]
+            live_prog = min(live_now)
+            self.assertNotEqual(live_prog, stale_att.beacon)
+            self.assertFalse(P.verify_market(
+                stale_att,
+                KEYS[i - 1],
+                stale_leaf0,
+                stale_proof0,
+                self.descriptors[0],
+                self.catalog_tree.proof(0),
+                self.catalog_tree.root,
+                beacon=live_prog,
+                last_seq_no=stale_att.seq_no - 1,
+            ))
 
             # Every signer maintains 64 live coins and distinct leased outpoints across its rounds.
             pool_live = [c for c in signers[i].core.pool.coins() if c.state != U.SPENT]
@@ -833,6 +883,50 @@ class PerpFormat3EndToEnd(CommitteeHarness):
                 if "beacon_coin" in r
             ]
             self.assertEqual(len(leased_history), len(set(leased_history)))
+
+        # Exercise PerpWatcher rejecting rotated-out Minute-0 roots through its live_beacon hook
+        # (even though T0 is within max_age), then assembling a 5-of-7 bundle once 5 signers
+        # publish roots under currently live rotated beacon programs.
+        stale_dir = os.path.join(self.base, "stale-hook-check")
+        stale_out = os.path.join(stale_dir, "out")
+        os.makedirs(stale_out)
+        stale_logs = {}
+        for i in range(1, 8):
+            p = os.path.join(stale_dir, f"signer-{i}.log")
+            stale_logs[i] = p
+            append_jsonl(p, self.signer_records(i)[0])
+        stale_w_cfg = self.build_watcher_config(
+            signers=[{"name": f"signer-{i}", "logs": [stale_logs[i]]} for i in range(1, 8)],
+            state=os.path.join(stale_out, "state.json"),
+            output=stale_out,
+        )
+        with W.PerpWatcher(
+            stale_w_cfg,
+            find_coins=self.chain.find_coins,
+            live_beacon=self.chain.live_beacon,
+            clock=self.clock,
+        ) as stale_watcher:
+            self.assertEqual(
+                stale_watcher.round(),
+                {"bundles": 0, "certs": 0, "conflicts": 0, "slashes": 0},
+            )
+            for i in range(1, 8):
+                self.assertIn("its beacon is not live", stale_watcher.errors[f"signer {i}"])
+            for i in range(1, 6):
+                step3_rec = next(
+                    r for r in self.signer_records(i) if "openings" in r and r["time"] == step3
+                )
+                append_jsonl(stale_logs[i], step3_rec)
+            self.assertEqual(
+                stale_watcher.round(),
+                {"bundles": 1, "certs": 0, "conflicts": 0, "slashes": 0},
+            )
+            for i in range(1, 6):
+                self.assertNotIn(f"signer {i}", stale_watcher.errors)
+            stale_hook_bundles = read_jsonl(os.path.join(stale_out, "perp-bundles.log"))
+            self.assertEqual(len(stale_hook_bundles), 1)
+            self.assertTrue(stale_hook_bundles[0]["beacons_checked"])
+            self.assertEqual(stale_hook_bundles[0]["signers"], [1, 2, 3, 4, 5])
 
         # Verify all 4 bundles and all 4 QuorumStepCerts across all 25 catalog markets.
         bundles = self.watcher_records("bundles")
@@ -863,6 +957,7 @@ class PerpFormat3EndToEnd(CommitteeHarness):
             chosen_leaves_by_mid = {mid: [] for mid in MARKET_IDS}
             for slot, att_d in zip(b_rec["slots"], b_rec["attestations"], strict=True):
                 r = slot["signer"]
+                slot_beacon = bytes.fromhex(slot["beacon"])
                 att = S.root_of(att_d)
                 self.assertEqual(att.digest(), A.tagged_hash(P.TAG, att.message()))
                 round_rec = next(
@@ -881,23 +976,127 @@ class PerpFormat3EndToEnd(CommitteeHarness):
                         desc,
                         self.catalog_tree.proof(desc.market_id),
                         self.catalog_tree.root,
-                        beacon=att.beacon,
+                        beacon=slot_beacon,
                         last_seq_no=att.seq_no - 1,
                     ))
                     chosen_leaves_by_mid[desc.market_id].append(leaf)
 
             for mid, med_d in enumerate(b_rec["medians"]):
-                expected_med = P.median_leaf(chosen_leaves_by_mid[mid])
+                leaves = chosen_leaves_by_mid[mid]
                 self.assertEqual(med_d["market_id"], mid)
                 self.assertEqual(med_d["symbol"], C.CATALOG[mid].symbol)
                 self.assertEqual(
                     (med_d["mark"], med_d["twap60"], med_d["i_fund"], med_d["flags"]),
-                    (expected_med.mark, expected_med.twap60, expected_med.i_fund, expected_med.flags),
+                    (
+                        sorted(l.mark for l in leaves)[2],
+                        sorted(l.twap60 for l in leaves)[2],
+                        sorted(l.i_fund for l in leaves)[2],
+                        P.SESSION_OPEN,
+                    ),
                 )
                 if idx > 0:
                     # Ramp samples produce twap60 strictly between prior and current mark.
-                    self.assertNotEqual(med_d["twap60"], med_d["mark"])
+                    prev_med_d = bundles[idx - 1]["medians"][mid]
+                    self.assertGreater(med_d["twap60"], prev_med_d["mark"])
+                    self.assertLess(med_d["twap60"], med_d["mark"])
                     self.assertNotEqual(med_d["i_fund"], 0)
+
+        # Pin independent fixed literal medians (mark, twap60) at Minute 0 and Minute 3 across
+        # Crypto, Equity, Index, Spot Metal, Contango Energy, and Backwardation Energy.
+        expected_medians_t0 = {
+            0: (9_645_175_000_000, 9_645_175_000_000),
+            3: (1_199_400_000, 1_199_400_000),
+            8: (13_993_000_000, 13_993_000_000),
+            18: (604_697_500_000, 604_697_500_000),
+            20: (274_862_500_000, 274_862_500_000),
+            22: (7_097_005_278, 7_097_005_278),
+            23: (7_595_783_542, 7_595_783_542),
+        }
+        expected_medians_t3 = {
+            0: (9_704_016_354_605, 9_695_174_060_047),
+            3: (1_206_717_060, 1_205_617_500),
+            8: (14_078_365_696, 14_065_537_496),
+            18: (608_386_517_569, 607_832_156_097),
+            20: (276_539_326_168, 276_287_343_680),
+            22: (7_129_738_371, 7_124_845_870),
+            23: (7_630_664_808, 7_625_451_801),
+        }
+        for mid, expected_pair in expected_medians_t0.items():
+            m0 = bundles[0]["medians"][mid]
+            self.assertEqual((m0["mark"], m0["twap60"]), expected_pair)
+        for mid, expected_pair in expected_medians_t3.items():
+            m3 = bundles[3]["medians"][mid]
+            self.assertEqual((m3["mark"], m3["twap60"]), expected_pair)
+
+        # Negative production checks on QuorumStepCert.verify, verify_proof, and verify_market.
+        sample_cert = Q.QuorumStepCert.decode(bytes.fromhex(certs[-1]["cert"]))
+        v0_key, v0_sig = sample_cert.votes[0]
+        bad_v0_sig = bytes([v0_sig[0] ^ 0x01]) + v0_sig[1:]
+        tampered_cert = replace(sample_cert, votes=((v0_key, bad_v0_sig), *sample_cert.votes[1:]))
+        self.assertFalse(tampered_cert.verify(
+            KEYS, chain_id=self.chain_id, epoch=self.epoch, step=step3, market_ids=MARKET_IDS,
+        ))
+        foreign_committee = (A.xonly_pubkey((99).to_bytes(32, "big")), *KEYS[1:])
+        self.assertFalse(sample_cert.verify(
+            foreign_committee, chain_id=self.chain_id, epoch=self.epoch, step=step3,
+            market_ids=MARKET_IDS,
+        ))
+        self.assertFalse(sample_cert.verify(
+            (*KEYS[1:], KEYS[0]), chain_id=self.chain_id, epoch=self.epoch, step=step3,
+            market_ids=MARKET_IDS,
+        ))
+        self.assertFalse(sample_cert.verify(
+            KEYS, chain_id=self.chain_id, epoch=self.epoch, step=step3 - 60,
+            market_ids=MARKET_IDS,
+        ))
+
+        sample_slot = bundles[-1]["slots"][0]
+        sample_r = sample_slot["signer"]
+        sample_att = S.root_of(bundles[-1]["attestations"][0])
+        sample_live_beacon = self.chain.live_beacon(sample_r, sample_att)
+        self.assertEqual(sample_live_beacon, bytes.fromhex(sample_slot["beacon"]))
+        sample_rec = next(
+            rec for rec in self.signer_records(sample_r)
+            if "openings" in rec and rec.get("seq_no") == sample_att.seq_no
+        )
+        sample_leaf, sample_proof = S.openings_of(sample_rec)[0]
+        sample_desc = self.descriptors[0]
+        sample_cat_proof = self.catalog_tree.proof(0)
+
+        bad_leaf = replace(sample_leaf, mark=sample_leaf.mark + 1)
+        bad_proof = (bytes([sample_proof[0][0] ^ 0x01]) + sample_proof[0][1:], *sample_proof[1:])
+        bad_cat_proof = (
+            bytes([sample_cat_proof[0][0] ^ 0x01]) + sample_cat_proof[0][1:],
+            *sample_cat_proof[1:],
+        )
+        self.assertFalse(P.verify_proof(bad_leaf, sample_proof, sample_att.markets_root))
+        self.assertFalse(P.verify_proof(sample_leaf, bad_proof, sample_att.markets_root))
+        self.assertFalse(P.verify_proof(sample_desc, bad_cat_proof, self.catalog_tree.root))
+        self.assertFalse(P.verify_market(
+            sample_att, KEYS[sample_r - 1], bad_leaf, sample_proof,
+            sample_desc, sample_cat_proof, self.catalog_tree.root,
+            beacon=sample_live_beacon, last_seq_no=sample_att.seq_no - 1,
+        ))
+        self.assertFalse(P.verify_market(
+            sample_att, KEYS[sample_r - 1], sample_leaf, bad_proof,
+            sample_desc, sample_cat_proof, self.catalog_tree.root,
+            beacon=sample_live_beacon, last_seq_no=sample_att.seq_no - 1,
+        ))
+        other_live_beacon = next(
+            prog for prog in set(self.chain.beacon_utxos[sample_r].values())
+            if prog != sample_live_beacon
+        )
+        self.assertFalse(P.verify_market(
+            sample_att, KEYS[sample_r - 1], sample_leaf, sample_proof,
+            sample_desc, sample_cat_proof, self.catalog_tree.root,
+            beacon=other_live_beacon, last_seq_no=sample_att.seq_no - 1,
+        ))
+        for replayed_seq in (sample_att.seq_no, sample_att.seq_no + 1):
+            self.assertFalse(P.verify_market(
+                sample_att, KEYS[sample_r - 1], sample_leaf, sample_proof,
+                sample_desc, sample_cat_proof, self.catalog_tree.root,
+                beacon=sample_live_beacon, last_seq_no=replayed_seq,
+            ))
 
         # Confirm distinct Format 3 roots across signers at step3 alongside identical QC votes.
         step3_roots = {
@@ -1161,24 +1360,57 @@ class PerpFormat3EndToEnd(CommitteeHarness):
                 a = cp.anchors[spot_metal]
                 self.assertEqual((a.f1, a.f2, a.roll_seconds, a.cycle), (0, 0, 0, 0))
 
-        # Verify exact discrete roll_delta * Q32 + base_funding across WTI (+), BRENT (-), COPPER (+).
+        # Pin exact independent literal anchors (f1, f2, roll_seconds, cycle, premium_e8, i_fund)
+        # and roll_delta values across WTI (+), BRENT (-), and COPPER (+) without circular calls.
+        self.assertEqual(
+            {mid: (cp0.anchors[mid].f1, cp0.anchors[mid].f2, cp0.anchors[mid].roll_seconds,
+                   cp0.anchors[mid].cycle, cp0.anchors[mid].premium_e8, cp0.anchors[mid].i_fund)
+             for mid in (22, 23, 24)},
+            {
+                22: (7_101_420_000, 7_301_460_000, 431_880, 0, 0, 0),
+                23: (7_601_520_000, 7_451_490_000, 431_880, 0, 0, 0),
+                24: (435_087_000, 447_089_400, 431_880, 0, 0, 0),
+            },
+        )
+        self.assertEqual(
+            {mid: (cp1.anchors[mid].f1, cp1.anchors[mid].f2, cp1.anchors[mid].roll_seconds,
+                   cp1.anchors[mid].cycle, cp1.anchors[mid].premium_e8, cp1.anchors[mid].i_fund)
+             for mid in (22, 23, 24)},
+            {
+                22: (7_095_740_000, 7_295_620_000, 431_940, 0, 12_500, 125_859_356_783_617),
+                23: (7_595_440_000, 7_445_530_000, 431_940, 0, 12_500, -82_832_067_447_398),
+                24: (434_739_000, 446_731_800, 431_940, 0, 12_500, 7_559_437_839_863),
+            },
+        )
+        self.assertEqual(
+            {mid: (cp2.anchors[mid].f1, cp2.anchors[mid].f2, cp2.anchors[mid].roll_seconds,
+                   cp2.anchors[mid].cycle, cp2.anchors[mid].premium_e8, cp2.anchors[mid].i_fund)
+             for mid in (22, 23, 24)},
+            {
+                22: (7_095_740_000, 7_295_620_000, C.ROLL_SECONDS, 0, 12_500, 251_637_134_028_733),
+                23: (7_595_440_000, 7_445_530_000, C.ROLL_SECONDS, 0, 12_500, -165_608_318_950_263),
+                24: (434_739_000, 446_731_800, C.ROLL_SECONDS, 0, 12_500, 15_114_582_203_141),
+            },
+        )
+        self.assertEqual(
+            {mid: F.roll_delta(cp0.anchors[mid], 431_940, cycle=0) for mid in (22, 23, 24)},
+            {22: 27_784, 23: -20_837, 24: 1_667},
+        )
+        self.assertEqual(
+            {mid: F.roll_delta(cp1.anchors[mid], C.ROLL_SECONDS, cycle=0) for mid in (22, 23, 24)},
+            {22: 27_765, 23: -20_824, 24: 1_666},
+        )
         for prev_cp, cur_cp in ((cp0, cp1), (cp1, cp2)):
-            for mid, sign in ((22, 1), (23, -1), (24, 1)):
+            for mid in (22, 23, 24):
                 prev_a = prev_cp.anchors[mid]
                 cur_a = cur_cp.anchors[mid]
                 delta = F.roll_delta(prev_a, cur_a.roll_seconds, cycle=cur_a.cycle)
-                self.assertEqual((delta > 0) - (delta < 0), sign)
-                idx = F.futures_index(cur_a.f1, cur_a.f2, cur_a.roll_seconds)
-                expected_fund = prev_a.i_fund + F.base_funding(idx, cur_a.premium_e8) + delta * P.Q32
-                self.assertEqual(cur_a.i_fund, expected_fund)
                 # At constant certified legs and premium, mark jump minus roll funding is zero.
                 m_before = F.mark_price(F.futures_index(prev_a.f1, prev_a.f2, prev_a.roll_seconds),
                                         prev_a.premium_e8)
                 m_after = F.mark_price(F.futures_index(prev_a.f1, prev_a.f2, cur_a.roll_seconds),
                                        prev_a.premium_e8)
                 self.assertEqual((m_after - m_before) * P.Q32 - delta * P.Q32, 0)
-
-        self.assertEqual((cp2.anchors[22].roll_seconds, cp2.anchors[22].cycle), (C.ROLL_SECONDS, 0))
 
         # T0 + 180: only 4 signers online -> no QuorumStepCert formed!
         # Signers 1..4 advance to (0, cycle=1) using exact cert(T0+120), but get only 4 votes.
@@ -1210,15 +1442,20 @@ class PerpFormat3EndToEnd(CommitteeHarness):
         cp_c1 = Q.QuorumStepCert.decode(
             bytes.fromhex(self.watcher_records("certs")[-1]["cert"])
         ).checkpoint
-        for mid, sign in ((22, 1), (23, -1), (24, 1)):
-            prev_a = cp_handoff.anchors[mid]
-            cur_a = cp_c1.anchors[mid]
-            self.assertEqual((cur_a.roll_seconds, cur_a.cycle), (60, 1))
-            delta = F.roll_delta(prev_a, 60, cycle=1)
-            self.assertEqual((delta > 0) - (delta < 0), sign)
-            idx = F.futures_index(cur_a.f1, cur_a.f2, 60)
-            self.assertEqual(cur_a.i_fund,
-                             prev_a.i_fund + F.base_funding(idx, cur_a.premium_e8) + delta * P.Q32)
+        self.assertEqual(
+            {mid: (cp_c1.anchors[mid].f1, cp_c1.anchors[mid].f2, cp_c1.anchors[mid].roll_seconds,
+                   cp_c1.anchors[mid].cycle, cp_c1.anchors[mid].premium_e8, cp_c1.anchors[mid].i_fund)
+             for mid in (22, 23, 24)},
+            {
+                22: (7_298_540_000, 7_548_490_000, 60, 1, 13_500, 407_258_987_880_685),
+                23: (7_448_510_000, 7_278_544_000, 60, 1, 13_500, -260_326_229_166_732),
+                24: (446_910_600, 460_907_800, 60, 1, 13_500, 23_863_889_201_701),
+            },
+        )
+        self.assertEqual(
+            {mid: F.roll_delta(cp_handoff.anchors[mid], 60, cycle=1) for mid in (22, 23, 24)},
+            {22: 34_713, 23: -23_605, 24: 1_944},
+        )
 
     def test_rational_split_and_cash_dividend_adjustments(self):
         phase = {"stage": "open_pre"}
@@ -1503,12 +1740,17 @@ class PerpFormat3EndToEnd(CommitteeHarness):
         })
 
         # Honest signers (1, 3, 4, 5, 6, 7) detect signer 2's proposal equivocation, withhold votes
-        # for signer 2, rotate to rank-1 leader after leader_timeout, and certify 5-of-7+ quorum!
+        # for signer 2 (and withhold fallback votes prior to leader_timeout expiry), then rotate to
+        # rank-1 leader after leader_timeout and certify 5-of-7+ quorum!
         honest = [i for i in range(1, 8) if i != 2]
         for i in honest:
             self.assertEqual(signers[i].tick(), 1)
             self.assertLess(signers[i].core.voted_step, step)
             self.assertIn("signer 2 equivocated", signers[i].errors.get("proposal", ""))
+        self.clock.now = step + self.signer_template["leader_timeout"] - 1
+        for i in honest:
+            self.assertEqual(signers[i].tick(), 0)
+            self.assertLess(signers[i].core.voted_step, step)
         self.clock.now = step + self.signer_template["leader_timeout"]
         for i in honest:
             self.assertEqual((signers[i].tick(), signers[i].errors), (1, {}))
@@ -1596,15 +1838,120 @@ class PerpFormat3EndToEnd(CommitteeHarness):
                 ["aa55", "bb66", W.CMR, slash["control_block"]],
             )
 
-        # Negative covenant checks: restoring a bond coin and mutating burn (-1 atom), signature,
-        # control block, or duplicate root/checkpoint must each be rejected by verify_slash_covenant.
+        # Negative checks against BOTH production slash construction/witness assembly (compose_slash,
+        # slash_path, satisfy, Equivocation, EquivocationDetector) AND simulated covenant predicates
+        # (under-burn, control block, signature, duplicate root, and duplicate checkpoint).
         sample_slash = copy.deepcopy(by_path_state[("slash_f3_root", B.BONDED)])
+        pb1 = W.PerpBond(KEYS[0], self.bond_asset, notice_seq, self.receipt_cmr)
+        pb2 = W.PerpBond(KEYS[1], self.bond_asset, notice_seq, self.receipt_cmr)
         pb3 = W.PerpBond(KEYS[2], self.bond_asset, notice_seq, self.receipt_cmr)
+        pb5 = W.PerpBond(KEYS[4], self.bond_asset, notice_seq, self.receipt_cmr)
+        pb6 = W.PerpBond(KEYS[5], self.bond_asset, notice_seq, self.receipt_cmr)
         fresh_coin = self.chain.add_bond_coin(pb3, amount=sample_slash["coin"]["amount"], signer_index=3)
         ev3 = W._evidence_of(conflicts[(3, K.ROOT)])
         fresh_slash = W.compose_slash(pb3, fresh_coin, ev3, self.chain.pay_to, 25)
         self.assertIsNotNone(self.chain.verify_slash_covenant(fresh_slash))
 
+        # Production compose_slash / slash_path / satisfy negatives:
+        # a) Mismatched bond key, empty presenter script, dust coin (< 95% burn + 1 atom), invalid state.
+        self.assertRaisesRegex(
+            ValueError, "another key", W.compose_slash, pb1, fresh_coin, ev3, self.chain.pay_to, 25,
+        )
+        self.assertRaisesRegex(
+            ValueError, "empty script", W.compose_slash, pb3, fresh_coin, ev3, b"", 25,
+        )
+        self.assertRaisesRegex(
+            ValueError, "cannot burn 95%",
+            W.compose_slash, pb3, dict(fresh_coin, amount=1), ev3, self.chain.pay_to, 0,
+        )
+        self.assertRaisesRegex(
+            ValueError, "state is 0 or 1",
+            W.compose_slash, pb3, dict(fresh_coin, state=2), ev3, self.chain.pay_to, 25,
+        )
+        # b) Non-slashable proposal conflict, same-root dual-beacon conflict, and bad-signature evidence.
+        ev_prop2 = W._evidence_of(conflicts[(2, K.PROPOSAL)])
+        coin2 = self.chain.find_coins(pb2)[0]
+        self.assertRaisesRegex(
+            ValueError, "does not slash",
+            W.compose_slash, pb2, coin2, ev_prop2, self.chain.pay_to, 25,
+        )
+        ev_same_root5 = W._evidence_of(conflicts[(5, K.ROOT)])
+        coin5 = self.chain.find_coins(pb5)[0]
+        self.assertTrue(ev_same_root5.verify())
+        self.assertFalse(ev_same_root5.bond_slashable)
+        self.assertRaisesRegex(
+            ValueError, "does not slash",
+            W.compose_slash, pb5, coin5, ev_same_root5, self.chain.pay_to, 25,
+        )
+        bad_ev3_sig = bytes([ev3.second[1][0] ^ 0x01]) + ev3.second[1][1:]
+        bad_sig_ev3 = replace(ev3, second=(ev3.second[0], bad_ev3_sig))
+        self.assertFalse(bad_sig_ev3.verify())
+        self.assertRaisesRegex(
+            ValueError, "does not slash",
+            W.compose_slash, pb3, fresh_coin, bad_sig_ev3, self.chain.pay_to, 25,
+        )
+        # c) Duplicate-root and duplicate-checkpoint evidence rejected by detector, Equivocation,
+        #    slash_path, and compose_slash.
+        att3_resigned = replace(att3, signature=b"").sign(SECRETS[2], b"\x11" * 32)
+        self.assertNotEqual(att3.signature, att3_resigned.signature)
+        dup_det = K.EquivocationDetector(KEYS)
+        self.assertIsNone(dup_det.observe_root(att3))
+        self.assertIsNone(dup_det.observe_root(att3_resigned))
+        dup_root_ev = K.Equivocation(
+            K.ROOT, KEYS[2], ("time", step),
+            (att3.message(), att3.signature),
+            (att3_resigned.message(), att3_resigned.signature),
+        )
+        self.assertFalse(dup_root_ev.verify())
+        self.assertRaisesRegex(ValueError, "does not slash", W.slash_path, dup_root_ev)
+        self.assertRaisesRegex(
+            ValueError, "does not slash",
+            W.compose_slash, pb3, fresh_coin, dup_root_ev, self.chain.pay_to, 25,
+        )
+
+        _, sig6_a = voted_cp6.sign(SECRETS[5], b"\x21" * 32)
+        _, sig6_b = voted_cp6.sign(SECRETS[5], b"\x22" * 32)
+        self.assertNotEqual(sig6_a, sig6_b)
+        self.assertIsNone(dup_det.observe_vote(voted_cp6, (KEYS[5], sig6_a)))
+        self.assertIsNone(dup_det.observe_vote(voted_cp6, (KEYS[5], sig6_b)))
+        dup_qc_ev = K.Equivocation(
+            K.STEP, KEYS[5], ("t_prev", self.chain_id, Q.committee_digest(KEYS), step),
+            (voted_cp6.message(), sig6_a),
+            (voted_cp6.message(), sig6_b),
+        )
+        self.assertFalse(dup_qc_ev.verify())
+        self.assertRaisesRegex(ValueError, "does not slash", W.slash_path, dup_qc_ev)
+        temp_coin6 = self.chain.add_bond_coin(pb6, amount=1_500_000, signer_index=6)
+        self.assertRaisesRegex(
+            ValueError, "does not slash",
+            W.compose_slash, pb6, temp_coin6, dup_qc_ev, self.chain.pay_to, 25,
+        )
+        # d) Production W.satisfy rejects mismatched CMR, failed Bit-Machine execution, and bad hex.
+        with mock.patch.object(
+            W.B, "seqc",
+            return_value={"cmr": "00" * 32, "executed": True, "witness_hex": "aa55", "program_hex": "bb66"},
+        ):
+            self.assertRaisesRegex(
+                ValueError, "another root",
+                W.satisfy, fresh_slash, "seqc", "expanded_source", "dd" * 32,
+            )
+        with mock.patch.object(
+            W.B, "seqc",
+            return_value={"cmr": W.CMR, "executed": False, "exec_error": "jet_verify failed"},
+        ):
+            self.assertRaisesRegex(
+                ValueError, "bond program refuses this slash.*jet_verify failed",
+                W.satisfy, fresh_slash, "seqc", "expanded_source", "dd" * 32,
+            )
+        with mock.patch.object(
+            W.B, "seqc",
+            return_value={"cmr": W.CMR, "executed": True, "witness_hex": "zz", "program_hex": "bb66"},
+        ):
+            self.assertRaises(
+                ValueError, W.satisfy, fresh_slash, "seqc", "expanded_source", "dd" * 32,
+            )
+
+        # Simulated covenant negative checks:
         # 1) 1 atom too little burned in output 0.
         under_burn_tx = T.Tx.parse(fresh_slash["tx"])
         under_burn_tx.vout[0].amount -= 1
@@ -1627,6 +1974,35 @@ class PerpFormat3EndToEnd(CommitteeHarness):
         )
         self.assertRaisesRegex(ValueError, "signature verification failed",
                                self.chain.verify_slash_covenant, bad_wit)
+
+        # 4) Duplicate-root witness PATH (valid signatures over identical markets_root at equal time).
+        same_root_att3 = replace(att3, beacon=b"\x34" * 32, signature=b"").sign(SECRETS[2])
+        dup_root_slash = copy.deepcopy(fresh_slash)
+        dup_root_slash["witness"]["PATH"]["value"] = (
+            f"Right(Left(({W._root_value(att3.message(), att3.signature)}, "
+            f"{W._root_value(same_root_att3.message(), same_root_att3.signature)})))"
+        )
+        self.assertRaisesRegex(
+            ValueError, "slash_f3_root requires distinct roots",
+            self.chain.verify_slash_covenant, dup_root_slash,
+        )
+
+        # 5) Duplicate-checkpoint witness PATH (two valid distinct signatures over one checkpoint).
+        ev6 = W._evidence_of(conflicts[(6, K.STEP)])
+        fresh_qc_slash = W.compose_slash(pb6, temp_coin6, ev6, self.chain.pay_to, 25)
+        self.assertIsNotNone(self.chain.verify_slash_covenant(fresh_qc_slash))
+        dup_qc_slash = copy.deepcopy(fresh_qc_slash)
+        dup_qc_slash["witness"]["PATH"]["value"] = (
+            f"Right(Right(Left((0x{voted_cp6.chain_id.hex()}, "
+            f"0x{voted_cp6.committee_hash.hex()}, {voted_cp6.step}, "
+            f"{W._vote_value(voted_cp6.message(), sig6_a)}, "
+            f"{W._vote_value(voted_cp6.message(), sig6_b)}))))"
+        )
+        self.assertRaisesRegex(
+            ValueError, "slash_qc requires two distinct checkpoint messages",
+            self.chain.verify_slash_covenant, dup_qc_slash,
+        )
+        del self.chain.bond_utxos[(temp_coin6["txid"], temp_coin6["vout"])]
 
         # Restarting PerpWatcher slashes the newly added unspent coin of known equivocator signer 3
         # once without re-emitting conflicts or repeating the 3 previously slashed coins, and a
